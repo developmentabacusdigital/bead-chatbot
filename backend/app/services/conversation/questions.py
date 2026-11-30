@@ -38,9 +38,11 @@ def summary(problem):
     labels = {
         "product_family": "Product family", "application": "Application",
         "mounting": "Mounting", "pin_type": "Pin shape", "material": "Material",
-        "end_type": "End type", "item_number": "Item number", "volume": "Estimated volume",
-        "length_in_min": "Length (min)", "length_in_max": "Length (max)",
-        "diameter_in_min": "Diameter (min)", "diameter_in_max": "Diameter (max)",
+        "end_type": "End type", "item_number": "Item number",
+        "position_count": "Connector positions (RFI note, not a catalog filter)",
+        "volume": "Estimated volume",
+        "length_in_min": "Length (min, in)", "length_in_max": "Length (max, in)",
+        "diameter_in_min": "Diameter (min, in)", "diameter_in_max": "Diameter (max, in)",
     }
     lines = []
     for field_name, label in labels.items():
@@ -50,5 +52,11 @@ def summary(problem):
         marker = ""
         if c.source != "user_stated":
             marker = "  (" + c.source + " - please confirm)"
+        raw = getattr(c, "raw_value", None)
+        if raw:
+            marker += "  (as stated: " + str(raw) + ")"
         lines.append("  - " + label + ": " + str(c.value) + marker)
+    if problem.freeform_notes:
+        for note in problem.freeform_notes:
+            lines.append("  - Note: " + str(note))
     return "\n".join(lines) if lines else "  (nothing captured yet)"

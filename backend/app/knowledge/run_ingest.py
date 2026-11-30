@@ -14,7 +14,7 @@ from app.knowledge.crawl import crawl_all
 from app.knowledge.extract import extract_product_table, extract_article_text
 from app.knowledge.chunk import chunk_text
 from app.knowledge.embed import embed_texts
-from app.knowledge.store import write_products, write_chunks, build_vector_store
+from app.knowledge.store import write_products, write_chunks, write_corpus, build_vector_store
 
 def main():
     print("=" * 60)
@@ -81,6 +81,8 @@ def main():
     print(f"\n       TOTAL CHUNKS: {len(all_chunks)}")
     chunks_path = write_chunks(all_chunks)
     print(f"       wrote {chunks_path}")
+    corpus_path = write_corpus(all_chunks)
+    print(f"       wrote {corpus_path}")
 
     print("\n       embedding...")
     embeddings = embed_texts([c.text for c in all_chunks])

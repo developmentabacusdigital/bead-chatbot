@@ -11,11 +11,20 @@ PRODUCT_HEADER_MAP = {
     "material": "material",
     "type": "pin_type",
     "end type": "end_type",
+    "staking end type": "staking_end_type",
+    "contact end type": "contact_end_type",
     "feature type": "feature_type",
     "length \"l\"": "length_in",
     "length (l)": "length_in",
+    "length \"oal\"": "length_in",
     "square \"a\"": "square_in",
     "diameter \"d\"": "diameter_in",
+    "feature width \"clw\"": "feature_width_in",
+    "feature diameter \"cld\"": "feature_diameter_in",
+    "staking diameter \"sd\"": "staking_diameter_in",
+    "contact diameter \"cd\"": "contact_diameter_in",
+    "staking inside or hole diameter \"id or hs\"": "staking_hole_diameter_in",
+    "contact inside or hole diameter \"id or hc\"": "contact_hole_diameter_in",
 }
 
 
@@ -24,7 +33,8 @@ def _normalize_header(raw):
 
 
 def _clean_cell(text):
-    return text.replace("N/A", "").strip()
+    cleaned = text.replace("N/A", "").strip()
+    return cleaned or None
 
 
 def extract_product_table(soup):

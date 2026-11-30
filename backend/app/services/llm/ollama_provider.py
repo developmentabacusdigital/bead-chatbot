@@ -1,12 +1,17 @@
 """Ollama provider. Uses the local Ollama HTTP API."""
-import json
+import os
 import httpx
+
+from app.services.llm.provider import (
+    LLMGenerationError,
+    LLMUnavailableError,
+)
 
 
 class OllamaProvider:
-    def __init__(self, base_url="http://localhost:11434", model="qwen2.5-coder:7b", timeout=60.0):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+    def __init__(self, base_url=None, model=None, timeout=60.0):
+        self.base_url = (base_url or os.environ.get("BEAD_OLLAMA_URL", "http://localhost:11434")).rstrip("/")
+        self.model = model or os.environ.get("BEAD_OLLAMA_MODEL", "qwen2.5-coder:7b")
         self.timeout = timeout
 
     def is_available(self):
@@ -34,5 +39,7 @@ class OllamaProvider:
                 r.raise_for_status()
                 data = r.json()
                 return data.get("response", "").strip()
+        except httpx.RequestError as e:
+            raise LLMUnavailableError("Ollama unreachable") from e
         except Exception as e:
-            raise RuntimeError(f"Ollama call failed: {e}")
+            raise LLMGenerationError("Ollama generation failed") from e

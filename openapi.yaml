@@ -1,0 +1,285 @@
+openapi: 3.1.0
+info:
+  title: Bead Electronics Assistant
+  version: 0.1.0
+  description: Conversational product discovery + technical assistance for Bead Electronics.
+paths:
+  /:
+    get:
+      summary: Root
+      operationId: root__get
+      responses:
+        "200":
+          description: Service status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  service:
+                    type: string
+                  status:
+                    type: string
+                  docs:
+                    type: string
+  /api/health:
+    get:
+      summary: Health
+      tags: [chat]
+      operationId: health_api_health_get
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  provider:
+                    type: string
+  /api/chat:
+    post:
+      summary: Chat
+      tags: [chat]
+      operationId: chat_api_chat_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatRequest"
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatResponse"
+        "400":
+          description: Empty message
+        "422":
+          description: Validation Error
+  /api/session/{session_id}:
+    get:
+      summary: Get Session
+      tags: [chat]
+      operationId: get_session_api_session__session_id__get
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session state
+          content:
+            application/json:
+              schema:
+                type: object
+        "404":
+          description: Session not found
+  /api/reset/{session_id}:
+    post:
+      summary: Reset Session
+      tags: [chat]
+      operationId: reset_session_api_reset__session_id__post
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: New session ID
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  new_session_id:
+                    type: string
+  /api/rfi:
+    post:
+      summary: Submit or Prepare RFI
+      tags: [chat]
+      operationId: submit_rfi_api_rfi_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RfiRequest"
+      responses:
+        "200":
+          description: RFI prepared or submitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RfiResponse"
+        "422":
+          description: Validation Error
+        "502":
+          description: SMTP delivery failed
+components:
+  schemas:
+    ChatRequest:
+      type: object
+      required: [message]
+      properties:
+        session_id:
+          type: [string, "null"]
+        message:
+          type: string
+        state:
+          type: [object, "null"]
+    ChatResponse:
+      type: object
+      required: [session_id, reply, intent, state, evidence, products, actions]
+      properties:
+        session_id:
+          type: string
+        reply:
+          type: string
+        intent:
+          type: [string, "null"]
+        state:
+          type: object
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvidenceInfo"
+        products:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductInfo"
+        actions:
+          type: array
+          items: {}
+        suggestions:
+          type: array
+          items: {}
+          default: []
+        degraded:
+          type: boolean
+          default: false
+        citations:
+          type: string
+          default: ""
+        llm_error:
+          type: boolean
+          default: false
+        warnings:
+          type: array
+          items:
+            type: string
+          default: []
+    ProductInfo:
+      type: object
+      required: [item_number]
+      properties:
+        item_number:
+          type: string
+        pin_type:
+          type: [string, "null"]
+        material:
+          type: [string, "null"]
+        end_type:
+          type: [string, "null"]
+        feature_type:
+          type: [string, "null"]
+        staking_end_type:
+          type: [string, "null"]
+        contact_end_type:
+          type: [string, "null"]
+        length_in:
+          type: [string, "null"]
+        square_in:
+          type: [string, "null"]
+        diameter_in:
+          type: [string, "null"]
+        feature_width_in:
+          type: [string, "null"]
+        feature_diameter_in:
+          type: [string, "null"]
+        staking_diameter_in:
+          type: [string, "null"]
+        contact_diameter_in:
+          type: [string, "null"]
+        staking_hole_diameter_in:
+          type: [string, "null"]
+        contact_hole_diameter_in:
+          type: [string, "null"]
+        source_url:
+          type: [string, "null"]
+        source_title:
+          type: [string, "null"]
+        missing_fields:
+          type: array
+          items:
+            type: string
+        incomplete:
+          type: boolean
+    EvidenceInfo:
+      type: object
+      properties:
+        source_title:
+          type: [string, "null"]
+        source_url:
+          type: [string, "null"]
+        content_type:
+          type: [string, "null"]
+        chunk_index:
+          type: [integer, "null"]
+    RfiRequest:
+      type: object
+      required: [contact_name, contact_email, summary]
+      properties:
+        contact_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        contact_email:
+          type: string
+          minLength: 3
+          maxLength: 254
+        company:
+          type: [string, "null"]
+          maxLength: 150
+        phone:
+          type: [string, "null"]
+          maxLength: 40
+        notes:
+          type: [string, "null"]
+          maxLength: 2000
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        requirements:
+          type: [object, "null"]
+        session_id:
+          type: [string, "null"]
+    RfiResponse:
+      type: object
+      required: [status, submitted, reference_id, recipient, subject, body, mailto_url, message]
+      properties:
+        status:
+          type: string
+        submitted:
+          type: boolean
+        reference_id:
+          type: string
+        recipient:
+          type: string
+        subject:
+          type: string
+        body:
+          type: string
+        mailto_url:
+          type: string
+        message:
+          type: string

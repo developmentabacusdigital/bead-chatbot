@@ -1,41 +1,67 @@
 """Choose an LLM provider based on environment configuration.
 
 Priority (when BEAD_LLM_PROVIDER=auto):
-    1. OpenRouter (if OPENROUTER_API_KEY is set)
-    2. Gemini     (if GEMINI_API_KEY is set)
+    1. OpenRouter (if OPENROUTER_API_KEY is set and valid)
+    2. Gemini     (if GEMINI_API_KEY is set and valid)
     3. Ollama     (if reachable at localhost:11434)
     4. Mock       (always works — deterministic fallback)
 """
+import logging
 import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[3] / ".env", override=True)
-from pathlib import Path
-from dotenv import load_dotenv
+from app.services.llm.provider import (
+    LLMAuthError,
+    LLMError,
+    LLMGenerationError,
+    LLMRateLimitError,
+    LLMUnavailableError,
+)
+
+logger = logging.getLogger(__name__)
 
 # Load .env relative to backend/ so the factory works even if config.py
-# hasn't been imported yet.
+# hasn't been imported yet. Do not override already-set env vars in production.
 _ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
-load_dotenv(_ENV_PATH, override=True)
+if _ENV_PATH.exists():
+    load_dotenv(_ENV_PATH, override=False)
+
+PRIORITY_ORDER = ("openrouter", "gemini", "ollama", "mock")
+
 _PROVIDER = None
 _PROVIDER_NAME = None
+_FAILED_PROVIDERS = set()
 
 
-def _build(provider_name):
-    if provider_name == "openrouter":
+def _build(name):
+    if name == "openrouter":
         from app.services.llm.openrouter_provider import OpenRouterProvider
         return OpenRouterProvider()
-    if provider_name == "gemini":
+    if name == "gemini":
         from app.services.llm.gemini_provider import GeminiProvider
         return GeminiProvider()
-    if provider_name == "ollama":
+    if name == "ollama":
         from app.services.llm.ollama_provider import OllamaProvider
         return OllamaProvider(
             model=os.environ.get("BEAD_OLLAMA_MODEL", "qwen2.5-coder:7b")
         )
     from app.services.llm.mock_provider import MockProvider
     return MockProvider()
+
+
+def _select_next_auto(exclude=None):
+    excluded = set(exclude or ()) | _FAILED_PROVIDERS
+    for name in PRIORITY_ORDER:
+        if name in excluded:
+            continue
+        try:
+            prov = _build(name)
+            if name == "mock" or (hasattr(prov, "is_available") and prov.is_available()):
+                return name, prov
+        except Exception as exc:
+            logger.warning("LLM provider %s unavailable during selection: %s", name, type(exc).__name__)
+    return "mock", _build("mock")
 
 
 def get_provider():
@@ -58,40 +84,43 @@ def get_provider():
         return _PROVIDER
 
     # Auto mode — try in priority order
-    try:
-        from app.services.llm.openrouter_provider import OpenRouterProvider
-        orp = OpenRouterProvider()
-        if orp.is_available():
-            _PROVIDER = orp
-            _PROVIDER_NAME = "openrouter"
-            return _PROVIDER
-    except Exception:
-        pass
-
-    try:
-        from app.services.llm.gemini_provider import GeminiProvider
-        gmp = GeminiProvider()
-        if gmp.is_available():
-            _PROVIDER = gmp
-            _PROVIDER_NAME = "gemini"
-            return _PROVIDER
-    except Exception:
-        pass
-
-    try:
-        from app.services.llm.ollama_provider import OllamaProvider
-        olm = OllamaProvider()
-        if olm.is_available():
-            _PROVIDER = olm
-            _PROVIDER_NAME = "ollama"
-            return _PROVIDER
-    except Exception:
-        pass
-
-    from app.services.llm.mock_provider import MockProvider
-    _PROVIDER = MockProvider()
-    _PROVIDER_NAME = "mock"
+    name, provider = _select_next_auto()
+    _PROVIDER = provider
+    _PROVIDER_NAME = name
     return _PROVIDER
+
+
+def complete_with_fallback(system: str, user: str, temperature: float = 0.2, max_tokens: int = 400) -> str:
+    """Run completion on the active provider, falling back in priority order on auto mode."""
+    global _PROVIDER, _PROVIDER_NAME
+    requested = os.environ.get("BEAD_LLM_PROVIDER", "auto").lower().strip()
+    provider = get_provider()
+    active_name = _PROVIDER_NAME or "auto"
+
+    try:
+        return provider.complete(system=system, user=user, temperature=temperature, max_tokens=max_tokens)
+    except (LLMAuthError, LLMRateLimitError, LLMUnavailableError, LLMGenerationError) as exc:
+        logger.warning("LLM provider %s failed (%s)", active_name, type(exc).__name__)
+        if requested in ("openrouter", "gemini", "ollama", "mock"):
+            raise
+        if isinstance(exc, LLMAuthError) and active_name != "auto":
+            _FAILED_PROVIDERS.add(active_name)
+
+        # Try remaining providers in priority order
+        tried = {active_name}
+        while True:
+            next_name, next_prov = _select_next_auto(exclude=tried)
+            tried.add(next_name)
+            _PROVIDER = next_prov
+            _PROVIDER_NAME = next_name
+            if next_name == "mock":
+                return next_prov.complete(system=system, user=user, temperature=temperature, max_tokens=max_tokens)
+            try:
+                return next_prov.complete(system=system, user=user, temperature=temperature, max_tokens=max_tokens)
+            except LLMError as next_exc:
+                logger.warning("Fallback LLM provider %s failed (%s)", next_name, type(next_exc).__name__)
+                if isinstance(next_exc, LLMAuthError):
+                    _FAILED_PROVIDERS.add(next_name)
 
 
 def provider_name():
@@ -103,7 +132,7 @@ def provider_name():
 
 def reset():
     """Force re-evaluation on next get_provider() call. Used by tests."""
-    global _PROVIDER, _PROVIDER_NAME
+    global _PROVIDER, _PROVIDER_NAME, _FAILED_PROVIDERS
     _PROVIDER = None
     _PROVIDER_NAME = None
-
+    _FAILED_PROVIDERS = set()

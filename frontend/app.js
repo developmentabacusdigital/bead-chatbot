@@ -3,16 +3,7 @@
    Stateless backend: client holds conversation state
    ============================================================ */
 
-const API_BASE = (function() {
-    // Local dev: browser is on localhost, backend runs on port 8000
-    const h = window.location.hostname;
-    if (h === "localhost" || h === "127.0.0.1") {
-        return "http://127.0.0.1:8000";
-    }
-    // Production: frontend and backend share the same Vercel domain.
-    // API calls go to /api/*, routed to the backend service.
-    return "";
-})();
+const API_BASE = typeof window.BEAD_API_BASE === "string" ? window.BEAD_API_BASE : "";
 
 const state = {
     sessionId: null,
@@ -50,7 +41,42 @@ function escapeHtml(str) {
     return String(str)
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;")
+        .replace(/`/g, "&#96;");
+}
+
+function textValue(value, fallback = "Not listed") {
+    if (value === null || value === undefined) return fallback;
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+        return trimmed || fallback;
+    }
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    return fallback;
+}
+
+function safeUrl(value) {
+    const text = textValue(value, "");
+    return /^https?:\/\//i.test(text) ? text : "";
+}
+
+function arrayValue(value) {
+    return Array.isArray(value) ? value : [];
+}
+
+function cleanAnswerText(value) {
+    return textValue(value, "")
+        .replace(/\n\s*(?:sources?|references?)\s*:[\s\S]*$/i, "")
+        .replace(/\s*\[Source\s+\d+(?:\s*,\s*Source\s+\d+)*\]\s*/gi, " ")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+}
+
+function safeMailtoUrl(value) {
+    const text = textValue(value, "");
+    return /^mailto:[^\s?]+(?:\?[\w\-.~%/?#@:+&=]*)?$/i.test(text) ? text : "";
 }
 
 async function checkHealth() {
@@ -70,45 +96,74 @@ async function checkHealth() {
 
 function renderProductGrid(products) {
     const grid = el("div", { class: "product-grid" });
-    products.forEach((p) => {
-        const url = p.source_url || "";
+    arrayValue(products).forEach((p) => {
+        if (!p || typeof p !== "object") return;
+        const url = safeUrl(p.source_url);
+        const item = textValue(p.item_number, "Item not listed");
         const card = url
-            ? el("a", { class: "product-card", href: url, target: "_blank", rel: "noopener" })
-            : el("div", { class: "product-card" });
+            ? el("a", {
+                class: "product-card" + (p.incomplete ? " incomplete" : ""),
+                href: url, target: "_blank", rel: "noopener",
+                title: textValue(p.source_title, "View " + item + " in the Bead catalog"),
+            })
+            : el("div", { class: "product-card" + (p.incomplete ? " incomplete" : "") });
 
-        card.innerHTML =
-            "<div class=\"product-part\">" + escapeHtml(p.item_number || "?") + "</div>" +
-            "<div class=\"product-spec\"><span class=\"product-spec-label\">Type</span><span class=\"product-spec-value\">" + escapeHtml(p.pin_type || "-") + "</span></div>" +
-            "<div class=\"product-spec\"><span class=\"product-spec-label\">Material</span><span class=\"product-spec-value\">" + escapeHtml(p.material || "-") + "</span></div>" +
-            "<div class=\"product-spec\"><span class=\"product-spec-label\">Length</span><span class=\"product-spec-value\">" + escapeHtml(p.length_in || "-") + "</span></div>" +
-            "<div class=\"product-spec\"><span class=\"product-spec-label\">Diameter</span><span class=\"product-spec-value\">" + escapeHtml(p.diameter_in || "-") + "</span></div>" +
-            (url ? "<div class=\"product-link-hint\">View in catalog &rarr;</div>" : "");
+        const spec = (label, value, missing) =>
+            "<div class=\"product-spec\"><span class=\"product-spec-label\">" + escapeHtml(label)
+            + "</span><span class=\"product-spec-value" + (missing ? " missing" : "") + "\">"
+            + escapeHtml(textValue(value)) + "</span></div>";
+
+        const missing = Array.isArray(p.missing_fields) ? p.missing_fields : [];
+        let html = "<div class=\"product-part\">" + escapeHtml(item) + "</div>";
+        html += spec("Type", p.pin_type, missing.includes("pin_type"));
+        html += spec("Material", p.material, missing.includes("material"));
+        html += spec("Length", p.length_in, missing.includes("length_in"));
+        html += spec("Diameter", p.diameter_in, missing.includes("diameter_in"));
+        if (textValue(p.feature_type, "") !== "") html += spec("Feature", p.feature_type, false);
+        if (textValue(p.end_type, "") !== "") html += spec("End type", p.end_type, false);
+        if (textValue(p.square_in, "") !== "") html += spec("Square", p.square_in, false);
+        [
+            ["Staking end", p.staking_end_type],
+            ["Contact end", p.contact_end_type],
+            ["Feature width", p.feature_width_in],
+            ["Feature dia", p.feature_diameter_in],
+            ["Staking dia", p.staking_diameter_in],
+            ["Contact dia", p.contact_diameter_in],
+            ["Staking hole", p.staking_hole_diameter_in],
+            ["Contact hole", p.contact_hole_diameter_in],
+        ].forEach(([label, value]) => {
+            if (textValue(value, "") !== "") html += spec(label, value, false);
+        });
+        if (p.incomplete) html += "<div class=\"product-data-note\">Limited catalog data - confirm with Bead</div>";
+        html += url ? "<div class=\"product-link-hint\">View in catalog &rarr;</div>" : "";
+        card.innerHTML = html;
         grid.appendChild(card);
     });
     return grid;
 }
 
 function renderComparisonTable(action) {
-    const a = action.a || {};
-    const b = action.b || {};
+    const a = action && action.a ? action.a : {};
+    const b = action && action.b ? action.b : {};
     const wrap = el("div", { class: "comparison-wrap" });
     const table = el("table", { class: "comparison-table" });
 
     const thead = el("thead");
     const headerRow = el("tr");
     headerRow.appendChild(el("th", {}, ["Field"]));
-    headerRow.appendChild(el("th", { class: "col-a" }, [a.item_number || "A"]));
-    headerRow.appendChild(el("th", { class: "col-b" }, [b.item_number || "B"]));
+    headerRow.appendChild(el("th", { class: "col-a" }, [textValue(a.item_number, "A")]));
+    headerRow.appendChild(el("th", { class: "col-b" }, [textValue(b.item_number, "B")]));
     thead.appendChild(headerRow);
     table.appendChild(thead);
 
     const tbody = el("tbody");
-    (action.rows || []).forEach((r) => {
-        if (r.field === "item_number") return;
-        const tr = el("tr", { class: r.same ? "same" : "diff" });
-        tr.appendChild(el("td", { class: "field-label" }, [r.label]));
-        tr.appendChild(el("td", { class: "value-a" }, [String(r.a)]));
-        tr.appendChild(el("td", { class: "value-b" }, [String(r.b)]));
+    arrayValue(action && action.rows).forEach((r) => {
+        if (!r || r.field === "item_number") return;
+        const unknown = r.unknown === true;
+        const tr = el("tr", { class: unknown ? "unknown" : (r.same ? "same" : "diff") });
+        tr.appendChild(el("td", { class: "field-label" }, [textValue(r.label, textValue(r.field, "Field"))]));
+        tr.appendChild(el("td", { class: "value-a" }, [textValue(r.a)]));
+        tr.appendChild(el("td", { class: "value-b" }, [textValue(r.b)]));
         tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -117,24 +172,34 @@ function renderComparisonTable(action) {
     const legend = el("div", { class: "comparison-legend" });
     legend.innerHTML =
         "<span class=\"legend-item\"><span class=\"legend-dot same\"></span>Match</span>" +
-        "<span class=\"legend-item\"><span class=\"legend-dot diff\"></span>Difference</span>";
+        "<span class=\"legend-item\"><span class=\"legend-dot diff\"></span>Difference</span>" +
+        "<span class=\"legend-item\"><span class=\"legend-dot unknown\"></span>Not listed</span>";
     wrap.appendChild(legend);
 
     return wrap;
 }
 
-function renderSources(evidence) {
+function renderSources(evidence, citations) {
     const seen = new Set();
     const sources = el("div", { class: "sources" });
     sources.appendChild(el("div", { class: "sources-title" }, ["Sources"]));
-    evidence.forEach((e) => {
-        const url = e.source_url;
+    let index = 0;
+    arrayValue(evidence).forEach((e) => {
+        if (!e || typeof e !== "object") return;
+        const url = safeUrl(e.source_url);
         if (!url || seen.has(url)) return;
         seen.add(url);
+        index += 1;
         sources.appendChild(el("a", {
             class: "source-link", href: url, target: "_blank", rel: "noopener",
-        }, [e.source_title || url]));
+        }, ["Source " + index + ": " + textValue(e.source_title, url)]));
     });
+    if (!index && textValue(citations, "") !== "") {
+        sources.appendChild(el("div", { class: "source-link" }, [textValue(citations)]));
+    }
+    if (!index && textValue(citations, "") === "") {
+        sources.appendChild(el("div", { class: "source-link" }, ["No source links were supplied."]));
+    }
     return sources;
 }
 
@@ -149,6 +214,41 @@ function renderSuggestions(suggestions, onPick) {
     return wrap;
 }
 
+function isValidEmail(email) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || "").trim());
+}
+
+async function copyTextSafe(text, btn, statusEl, onCopied) {
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+        } else {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            if (!ok) throw new Error("Clipboard unavailable");
+        }
+        btn.textContent = "Copied";
+        if (typeof onCopied === "function") onCopied();
+        if (statusEl) {
+            statusEl.textContent = "RFI summary copied to clipboard.";
+            statusEl.className = "rfi-status success";
+        }
+        setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+    } catch (err) {
+        if (statusEl) {
+            statusEl.textContent = "Could not copy automatically. Please select and copy the summary text above.";
+            statusEl.className = "rfi-status error";
+        }
+    }
+}
+
 function renderRfiBlock(stateObj) {
     const ap = stateObj && stateObj.active_problem;
     if (!ap) return el("div");
@@ -160,66 +260,161 @@ function renderRfiBlock(stateObj) {
         ["pin_type", "Pin Type"],
         ["material", "Material"],
         ["end_type", "End Type"],
+        ["mounting", "Mounting"],
         ["application", "Application"],
+        ["length_in_min", "Length min (in)"],
+        ["length_in_max", "Length max (in)"],
+        ["diameter_in_min", "Diameter min (in)"],
+        ["diameter_in_max", "Diameter max (in)"],
+        ["position_count", "Connector Positions (RFI note)"],
         ["volume", "Volume"],
     ];
     fields.forEach(([k, label]) => {
         const c = ap[k];
-        if (c && c.value !== null && c.value !== undefined) {
-            lines.push(label + ": " + c.value);
+        if (c && c.value !== null && c.value !== undefined && typeof c.value !== "object") {
+            lines.push(label + ": " + textValue(c.value));
         }
     });
 
     const newline = String.fromCharCode(10);
+    const summaryText = lines.join(newline) || "General Bead Electronics product enquiry";
     const bodyText = "RFI from Bead Product Assistant" + newline + newline
-        + lines.join(newline)
+        + summaryText
         + newline + newline
         + "(Generated by the Bead Product Assistant)";
 
     const wrap = el("div", { class: "rfi-block" });
-    wrap.appendChild(el("div", { class: "rfi-title" }, ["RFI Summary"]));
-    const pre = el("pre", { class: "rfi-pre" }, [lines.join(newline)]);
+    let rfiPhase = "prepared";
+    const titleEl = el("div", { class: "rfi-title" }, ["RFI Summary (Prepared - Not Yet Submitted)"]);
+    const setPhase = (phase, status, statusClass) => {
+        rfiPhase = phase;
+        const labels = {
+            prepared: "RFI Summary (Prepared - Not Yet Submitted)",
+            copied: "RFI Summary (Copied - Not Yet Submitted)",
+            preparing: "RFI Summary (Preparing...)",
+            handoff: "RFI Summary (Prepared for Email Handoff)",
+            submitted: "RFI Summary (Submitted)",
+            failed: "RFI Summary (Submission Failed - Draft Available)",
+        };
+        titleEl.textContent = labels[phase] || labels.prepared;
+        titleEl.className = "rfi-title " + phase;
+        if (submitBtn) {
+            submitBtn.textContent = phase === "submitted" ? "Submitted" : "Prepare RFI";
+            submitBtn.disabled = phase === "submitted" || phase === "preparing";
+        }
+        if (statusEl) {
+            statusEl.textContent = status || "";
+            statusEl.className = "rfi-status " + (statusClass || "");
+        }
+    };
+    wrap.appendChild(titleEl);
+    const pre = el("pre", { class: "rfi-pre" }, [summaryText]);
     wrap.appendChild(pre);
 
+    const statusEl = el("div", { class: "rfi-status" });
+
+    // Contact form for /api/rfi handoff
+    const form = el("form", { class: "rfi-form" });
+    const nameInput = el("input", { class: "rfi-input", type: "text", placeholder: "Your name *", required: "required", maxlength: "120" });
+    const emailInput = el("input", { class: "rfi-input", type: "email", placeholder: "Work email *", required: "required", maxlength: "254" });
+    const companyInput = el("input", { class: "rfi-input", type: "text", placeholder: "Company (optional)", maxlength: "150" });
+    const submitBtn = el("button", { class: "rfi-primary", type: "submit" }, ["Prepare RFI"]);
+
+    form.appendChild(nameInput);
+    form.appendChild(emailInput);
+    form.appendChild(companyInput);
+
     const actions = el("div", { class: "rfi-actions" });
+    actions.appendChild(submitBtn);
 
     const mailto = "mailto:info@beadelectronics.com"
         + "?subject=" + encodeURIComponent("RFI from Bead Product Assistant")
         + "&body=" + encodeURIComponent(bodyText);
 
     const emailBtn = el("a", {
-        class: "rfi-primary",
+        class: "rfi-secondary",
         href: mailto,
         title: "Open your email client with this RFI pre-filled"
-    }, ["Email this to Bead"]);
+    }, ["Open in Email Client"]);
     actions.appendChild(emailBtn);
 
     const copyBtn = el("button", {
         class: "rfi-secondary",
-        onclick: () => {
-            navigator.clipboard.writeText(bodyText);
-            copyBtn.textContent = "Copied";
-            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
-        }
+        type: "button",
+        onclick: () => copyTextSafe(bodyText, copyBtn, statusEl,
+            () => setPhase("copied", "RFI summary copied.", "success")),
     }, ["Copy"]);
     actions.appendChild(copyBtn);
 
-    wrap.appendChild(actions);
+    form.appendChild(actions);
+    form.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const name = nameInput.value.trim();
+        const email = emailInput.value.trim();
+        const company = companyInput.value.trim();
+        if (!name) {
+            setPhase("failed", "Please enter your name.", "error");
+            return;
+        }
+        if (!isValidEmail(email)) {
+            setPhase("failed", "Please enter a valid email address.", "error");
+            return;
+        }
+        if (rfiPhase === "submitted") return;
+        submitBtn.disabled = true;
+        setPhase("preparing", "Preparing RFI...", "");
+        try {
+            const resp = await fetch(API_BASE + "/api/rfi", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    contact_name: name,
+                    contact_email: email,
+                    company: company || null,
+                    summary: summaryText,
+                    session_id: state.sessionId,
+                    requirements: state.currentState ? state.currentState.active_problem : null,
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                setPhase("failed", "The server could not prepare the RFI. Use the email handoff or copy instead.", "error");
+                return;
+            }
+            const mailtoUrl = safeMailtoUrl(data.mailto_url);
+            if (mailtoUrl) {
+                emailBtn.setAttribute("href", mailtoUrl);
+            }
+            const reference = textValue(data.reference_id, "");
+            const message = textValue(data.message, data.submitted ? "RFI submitted." : "RFI prepared for manual email handoff.");
+            setPhase(
+                data.submitted ? "submitted" : "handoff",
+                message + (reference ? " Reference: " + reference : ""),
+                data.submitted ? "success" : "info",
+            );
+        } catch (err) {
+            setPhase("failed", "Could not prepare RFI via server. Use 'Open in Email Client' or 'Copy' instead.", "error");
+        }
+    });
+
+    wrap.appendChild(form);
+    wrap.appendChild(statusEl);
     return wrap;
 }
 
 function addMessage(role, content, options = {}) {
-    const wrapper = el("div", { class: "message " + role });
+    const wrapper = el("div", { class: "message " + role + (options.error ? " error" : "") });
     const avatar = el("div", { class: "message-avatar" }, [role === "user" ? "You" : "B"]);
-    const bubble = el("div", { class: "message-content" });
+    const bubble = el("div", { class: "message-content" + (options.error ? " error" : "") });
 
-    if (content) {
-        const safe = escapeHtml(content).replace(/\n/g, "<br>");
+    const answerText = cleanAnswerText(content);
+    if (answerText) {
+        const safe = escapeHtml(answerText).replace(/\n/g, "<br>");
         bubble.innerHTML = safe;
     }
 
-    if (options.actions && options.actions.length) {
-        options.actions.forEach((action) => {
+    if (arrayValue(options.actions).length) {
+        arrayValue(options.actions).forEach((action) => {
             if (action.type === "comparison") {
                 bubble.appendChild(renderComparisonTable(action));
             }
@@ -233,8 +428,22 @@ function addMessage(role, content, options = {}) {
         bubble.appendChild(renderProductGrid(options.products));
     }
 
-    if (options.evidence && options.evidence.length) {
-        bubble.appendChild(renderSources(options.evidence));
+    if (options.degraded) {
+        bubble.appendChild(el("div", { class: "answer-status" }, [
+            options.llm_error
+                ? "AI synthesis unavailable - open the linked Bead source for exact wording."
+                : "Retrieval-only mode - open the linked Bead source for exact wording."
+        ]));
+    }
+
+    if (arrayValue(options.warnings).length) {
+        const warnings = el("div", { class: "answer-status warning" });
+        arrayValue(options.warnings).forEach((w) => warnings.appendChild(el("div", {}, [textValue(w)])));
+        bubble.appendChild(warnings);
+    }
+
+    if (arrayValue(options.evidence).length || textValue(options.citations, "") !== "") {
+        bubble.appendChild(renderSources(options.evidence, options.citations));
     }
 
     if (options.suggestions && options.suggestions.length) {
@@ -279,6 +488,7 @@ const FIELD_LABELS = {
     diameter_in_min: "Diameter (min)",
     diameter_in_max: "Diameter (max)",
     item_number: "Item Number",
+    position_count: "Positions (RFI note)",
     volume: "Volume",
 };
 
@@ -302,7 +512,7 @@ function renderConstraints(stateObj) {
         const inferred = e.source !== "user_stated";
         const item = el("div", { class: "constraint-item " + (inferred ? "inferred" : "") });
         item.appendChild(el("div", { class: "constraint-label" }, [e.label]));
-        item.appendChild(el("div", { class: "constraint-value" }, [String(e.value)]));
+        item.appendChild(el("div", { class: "constraint-value" }, [textValue(e.value)]));
         if (inferred) {
             item.appendChild(el("div", { class: "constraint-source" }, ["inferred"]));
         }
@@ -335,26 +545,35 @@ async function sendMessage(text) {
             body: JSON.stringify(body),
         });
 
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        const data = await r.json();
+        const payload = await r.json().catch(() => ({}));
+        if (!r.ok) {
+            const detail = textValue(payload.detail, "");
+            throw new Error(detail || ("HTTP " + r.status));
+        }
+        const data = payload;
 
         removeTyping();
         state.sessionId = data.session_id;
         state.currentState = data.state;  // store for next turn
 
-        addMessage("assistant", data.reply || "(no reply)", {
-            products: data.products || [],
-            evidence: data.evidence || [],
-            actions: data.actions || [],
-            suggestions: data.suggestions || [],
+        addMessage("assistant", textValue(data.reply, "No answer was generated."), {
+            products: arrayValue(data.products),
+            evidence: arrayValue(data.evidence),
+            actions: arrayValue(data.actions),
+            suggestions: arrayValue(data.suggestions),
+            warnings: arrayValue(data.warnings),
             state: data.state,
+            degraded: data.degraded === true,
+            citations: textValue(data.citations, ""),
+            llm_error: data.llm_error === true,
         });
 
         renderConstraints(data.state);
     } catch (e) {
         removeTyping();
-        addMessage("assistant",
-            "Sorry, I couldn't reach the assistant. Make sure the backend is running.");
+        addMessage("assistant", "Sorry, I couldn't reach the assistant. Please try again.", {
+            error: true,
+        });
         console.error(e);
     } finally {
         state.isSending = false;

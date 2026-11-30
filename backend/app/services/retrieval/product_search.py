@@ -1,5 +1,6 @@
 """Deterministic product search over products.json."""
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -8,15 +9,23 @@ from app.config import DATA_DIR
 
 _NUM_RE = re.compile(r"(-?\d+(?:\.\d+)?)")
 
+PUBLIC_PRODUCT_FIELDS = (
+    "item_number", "pin_type", "material", "end_type", "feature_type",
+    "staking_end_type", "contact_end_type", "length_in", "square_in", "diameter_in",
+    "feature_width_in", "feature_diameter_in", "staking_diameter_in",
+    "contact_diameter_in", "staking_hole_diameter_in", "contact_hole_diameter_in",
+    "source_url",
+)
+
 FAMILY_URL_PATTERNS = {
-    "hollow_pin": "hollow-contact-pins",
-    "solid_wire_pin": "solid-wire-pins",
-    "end_to_end_pin": "end-to-end-pins",
-    "pin_assembly": "pin-assemblies",
-    "square_end_to_end_pin": "square-end-to-end-pins",
-    "round_end_to_end_pin": "round-end-to-end-pins",
-    "square_wire_pin": "square-wire-pins",
-    "round_wire_pin": "round-wire-pins",
+    "hollow_pin": ("hollow-contact-pins",),
+    "solid_wire_pin": ("square-wire-pins", "round-wire-pins", "solid-wire-pins"),
+    "end_to_end_pin": ("end-to-end-pins",),
+    "pin_assembly": ("pin-assemblies",),
+    "square_end_to_end_pin": ("square-end-to-end-pins",),
+    "round_end_to_end_pin": ("round-end-to-end-pins",),
+    "square_wire_pin": ("square-wire-pins",),
+    "round_wire_pin": ("round-wire-pins",),
 }
 
 
@@ -29,17 +38,57 @@ def _parse_inches(s):
     return float(m.group(1)) if m else None
 
 
+def _parse_position_count(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    m = re.search(r"\b(\d+)\b", str(value))
+    if not m:
+        return None
+    count = int(m.group(1))
+    return count if count >= 1 else None
+
+
 @lru_cache(maxsize=1)
 def _load_products():
     path = DATA_DIR / "products.json"
     if not path.exists():
         raise FileNotFoundError("products.json missing.")
-    products = json.loads(path.read_text(encoding="utf-8"))
-    for p in products:
+    raw_products = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw_products, list):
+        raise ValueError("products.json must contain a list of product records.")
+
+    products = []
+    for record in raw_products:
+        if not isinstance(record, dict):
+            continue
+        p = {}
+        for key, value in record.items():
+            if isinstance(value, str):
+                value = value.strip()
+                if not value:
+                    value = None
+            p[key] = value
+        item_number = p.get("item_number")
+        if not isinstance(item_number, str) or not item_number:
+            continue
+        p["item_number"] = item_number
         p["_length_num"] = _parse_inches(p.get("length_in"))
         p["_square_num"] = _parse_inches(p.get("square_in"))
         p["_diameter_num"] = _parse_inches(p.get("diameter_in"))
+        raw_positions = next(
+            (p[key] for key in ("position_count", "positions", "number_of_positions") if key in p),
+            None,
+        )
+        p["_position_count"] = _parse_position_count(raw_positions)
+        products.append(p)
     return products
+
+
+def catalog_has_position_counts():
+    """True when at least one catalog record carries explicit position metadata."""
+    return any(p.get("_position_count") is not None for p in _load_products())
 
 
 def _ci_match(value, target):
@@ -55,9 +104,10 @@ def _range_match(value, lo, hi):
         return True
     if value is None:
         return False
-    if lo is not None and value < lo:
+    tolerance = 1e-9
+    if lo is not None and value < lo - tolerance:
         return False
-    if hi is not None and value > hi:
+    if hi is not None and value > hi + tolerance:
         return False
     return True
 
@@ -65,20 +115,34 @@ def _range_match(value, lo, hi):
 def _to_float(c):
     if c is None:
         return None
-    v = c["value"] if isinstance(c, dict) else c
+    if isinstance(c, dict):
+        v = c.get("value")
+    elif hasattr(c, "value"):
+        v = c.value
+    else:
+        v = c
+    if v is None or isinstance(v, bool):
+        return None
     try:
-        return float(v)
+        f = float(v)
+        if math.isnan(f) or math.isinf(f):
+            return None
+        return f
     except (TypeError, ValueError):
         return None
 
 
 def _family_matches(product_url, family_value):
-    if not family_value or not product_url:
+    if not family_value:
         return True
-    pattern = FAMILY_URL_PATTERNS.get(str(family_value))
-    if not pattern:
-        return True
-    return pattern in product_url
+    if not product_url:
+        return False
+    patterns = FAMILY_URL_PATTERNS.get(str(family_value))
+    if not patterns:
+        return False
+    if isinstance(patterns, str):
+        patterns = (patterns,)
+    return any(pat in product_url for pat in patterns)
 
 
 def search_products(problem, limit=10):
@@ -101,6 +165,7 @@ def search_products(problem, limit=10):
     square_hi = _to_float(getattr(problem, "square_in_max", None))
     dia_lo = _to_float(getattr(problem, "diameter_in_min", None))
     dia_hi = _to_float(getattr(problem, "diameter_in_max", None))
+    position_count = _parse_position_count(cv("position_count"))
 
     family_active = bool(product_family)
 
@@ -132,6 +197,8 @@ def search_products(problem, limit=10):
             continue
         if not _range_match(p.get("_diameter_num"), dia_lo, dia_hi):
             continue
+        if position_count is not None and p.get("_position_count") != position_count:
+            continue
 
         score = sum([
             1 if item_number else 0,
@@ -142,6 +209,7 @@ def search_products(problem, limit=10):
             1 if (length_lo is not None or length_hi is not None) else 0,
             1 if (square_lo is not None or square_hi is not None) else 0,
             1 if (dia_lo is not None or dia_hi is not None) else 0,
+            1 if position_count is not None else 0,
         ])
 
         p_clean = {k: v for k, v in p.items() if not k.startswith("_")}

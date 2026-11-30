@@ -14,6 +14,9 @@ PATTERNS = {
         r"\bvolume\b",
         r"how much (would|does|do)",
         r"\bpricing\b", r"\bprice\b",
+        r"\b(lead time|delivery time|availability|available)\b",
+        r"\bcustom (?:quote|product|pin|design|feasibility)\b",
+        r"\btooling (?:cost|charge)\b",
     ],
     "escalate": [
         # explicit human-request phrases
@@ -61,8 +64,11 @@ BEAD_KEYWORDS = [
     "medical", "automotive", "hollow", "overmold", "pcb",
 ]
 
+ITEM_NUMBER_RE = re.compile(r"\b[A-Z]\d{3}-\d{3,4}[A-Z]{0,3}\b")
+
 
 def classify(text):
+
     if not text or not text.strip():
         return "off_topic"
     lowered = text.lower().strip()
@@ -83,6 +89,8 @@ def classify(text):
             continue
         if intent == "escalate":
             continue  # already checked
+        if intent == "compare" and not ITEM_NUMBER_RE.search(text.upper()):
+            continue
         for pattern in regexes:
             if re.search(pattern, lowered):
                 return intent

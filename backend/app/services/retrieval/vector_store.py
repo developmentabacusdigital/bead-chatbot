@@ -1,21 +1,21 @@
 """In-memory TF-IDF vector store.
 
-The previous version loaded a precomputed embeddings.npz built with
-sentence-transformers (384-dim). Since we swapped to TF-IDF for Vercel
-(4096-dim), the stored matrix is now incompatible.
-
-Instead of loading a file, we fit TF-IDF on the embedded corpus once
-at module import and keep the normalized matrix in memory. Queries are
-transformed with the same fitted vectorizer, guaranteeing dimensional
-consistency.
+Loads knowledge chunks from content_chunks.jsonl when present (falling back
+to the bundled corpus.py literal), fits TF-IDF once at module import, and
+supports reload() after ingestion.
 """
+import json
+import logging
 import re
+from pathlib import Path
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from app.knowledge.corpus import CORPUS
+from app.config import DATA_DIR
+from app.knowledge.corpus import CORPUS as _BUNDLED_CORPUS
 
+logger = logging.getLogger(__name__)
 
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "for", "to", "in", "on", "at",
@@ -32,13 +32,87 @@ def _keywords(text):
     return set(w for w in words if w not in _STOPWORDS and len(w) > 2)
 
 
-# Fit once at module import
-_VECTORIZER = TfidfVectorizer(max_features=4096, ngram_range=(1, 2), stop_words="english")
-_TEXTS = [c["text"] for c in CORPUS if c.get("text")]
-_MATRIX = _VECTORIZER.fit_transform(_TEXTS).toarray().astype(np.float32)
-_norms = np.linalg.norm(_MATRIX, axis=1, keepdims=True)
-_norms[_norms == 0] = 1
-_MATRIX = _MATRIX / _norms
+def _load_corpus_records(chunks_path: Path = None):
+    """Return (records, source, diagnostics) for runtime knowledge retrieval."""
+    path = chunks_path or (DATA_DIR / "content_chunks.jsonl")
+    diagnostics = []
+
+    if path.exists():
+        records = []
+        line_number = 0
+        try:
+            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise ValueError("line %d is not a JSON object" % line_number)
+                if rec.get("text"):
+                    records.append(rec)
+        except Exception as exc:
+            diagnostics.append(
+                "invalid knowledge artefact %s (%s at line %d); using bundled corpus.py"
+                % (path, type(exc).__name__, line_number)
+            )
+        else:
+            if records:
+                return records, "content_chunks.jsonl", diagnostics
+            diagnostics.append("knowledge artefact %s contains no usable text; using bundled corpus.py" % path)
+    else:
+        diagnostics.append("knowledge artefact %s is missing; using bundled corpus.py" % path)
+
+    bundled = [c for c in _BUNDLED_CORPUS if c.get("text")]
+    if not bundled:
+        diagnostics.append("bundled corpus.py is empty or invalid")
+    return bundled, "corpus.py", diagnostics
+
+
+_CORPUS = []
+_VECTORIZER = None
+_MATRIX = None
+CORPUS_STATUS = {"source": None, "records": 0, "diagnostics": []}
+
+
+def reload(chunks_path: Path = None):
+    """Reload corpus from disk (or bundled fallback) and refit TF-IDF matrix."""
+    global _CORPUS, _VECTORIZER, _MATRIX
+    records, source, diagnostics = _load_corpus_records(chunks_path)
+    if not records:
+        detail = "; ".join(diagnostics) or "no knowledge corpus available"
+        raise RuntimeError("Knowledge corpus unavailable: " + detail)
+
+    CORPUS_STATUS.clear()
+    CORPUS_STATUS.update({
+        "source": source,
+        "records": len(records),
+        "diagnostics": list(diagnostics),
+    })
+    for message in diagnostics:
+        logger.warning("Knowledge corpus diagnostic: %s", message)
+
+    _CORPUS = records
+    _VECTORIZER = TfidfVectorizer(max_features=4096, ngram_range=(1, 2), stop_words="english")
+    texts = [c["text"] for c in _CORPUS]
+    mat = _VECTORIZER.fit_transform(texts).toarray().astype(np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1
+    _MATRIX = mat / norms
+    return len(_CORPUS)
+
+
+def corpus_status():
+    """Return the source and any diagnostics from the last corpus load."""
+    return dict(CORPUS_STATUS)
+
+
+def get_vectorizer():
+    if _VECTORIZER is None:
+        reload()
+    return _VECTORIZER
+
+
+reload()
 
 
 def search(query_vector, top_k=5):
@@ -50,7 +124,6 @@ def search(query_vector, top_k=5):
     n = np.linalg.norm(q)
     if n > 0:
         q = q / n
-    # Guard: if dims mismatch, truncate to the smaller for graceful degradation
     if q.shape[0] != _MATRIX.shape[1]:
         min_dim = min(q.shape[0], _MATRIX.shape[1])
         q = q[:min_dim]
@@ -61,7 +134,7 @@ def search(query_vector, top_k=5):
     idx = np.argsort(-scores)[:top_k]
     results = []
     for i in idx:
-        c = CORPUS[int(i)]
+        c = _CORPUS[int(i)]
         results.append({
             "text": c["text"],
             "source_url": c["source_url"],
@@ -77,7 +150,7 @@ def rerank(query, results, top_k=4):
     for r in results:
         c_kw = _keywords(r["text"])
         overlap = len(q_kw & c_kw) / max(len(q_kw), 1)
-        boost = 0.15 if r.get("content_type") == "blog" else 0.0
+        boost = 0.10 if r.get("content_type") == "blog" else 0.0
         r["_rerank_score"] = 0.6 * r["score"] + 0.4 * overlap + boost
     results.sort(key=lambda r: -r["_rerank_score"])
     return results[:top_k]
