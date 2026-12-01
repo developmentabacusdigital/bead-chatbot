@@ -124,12 +124,17 @@ def test_explicit_full_reset_clears_family_independent_constraints():
     assert ap["position_count"] is None
 
 
-def test_compatible_alternatives_action_is_labelled():
+def test_alternatives_do_not_claim_compatibility_from_shared_attributes():
     result = handle_turn(None, "Show me alternatives to W018-584AC")
     assert result["products"]
     alternatives = next(a for a in result["actions"] if a["type"] == "alternatives_summary")
-    assert alternatives["compatibility"] == "compatible"
-    assert "compatible alternatives" in result["reply"].lower()
+    # Sharing published characteristics is not evidence of compatibility.
+    assert alternatives["compatibility"] == "unconfirmed"
+    assert "not established" in alternatives["compatibility_basis"]
+    assert "compatible alternatives" not in result["reply"].lower()
+    assert "closest catalogue matches" in result["reply"].lower()
+    assert "share published characteristics only" in result["reply"].lower()
+    assert "sharing published characteristics does not establish compatibility" in result["reply"].lower()
 
 
 def test_position_count_without_catalog_metadata_is_honest():

@@ -76,6 +76,33 @@ CUSTOM_INQUIRY_PATTERNS = [
 ]
 
 
+# Natural-language ways of asking for alternative products. These are detected
+# separately from the coarse intent label because requests such as "I'd like to
+# explore other similar options - can you suggest alternatives?" read as
+# questions (they end with "?") yet must reach the catalogue alternative search.
+ALTERNATIVE_PATTERNS = [
+    r"\balternatives?\b",
+    r"\b(?:other|more|additional|similar|comparable|equivalent|closest|nearest)\s+"
+    r"(?:[a-z0-9-]+\s+){0,3}(?:options?|products?|parts?|pins?|choices?|candidates?|items?|matches?)\b",
+    r"\b(?:products?|parts?|pins?|options?|items?|something|anything|others?)\s+"
+    r"(?:that\s+(?:are|is)\s+)?(?:like|similar\s+to)\b",
+    r"\bsimilar\s+to\b",
+    r"\bcomparables?\b",
+    r"\bequivalents?\b",
+    r"\bvariants?\b",
+    r"\bexplore\s+(?:the\s+)?(?:other\s+)?(?:options?|alternatives?|products?|parts?|range)\b",
+    r"\b(?:close|similar|nearest)\s+matches?\b",
+]
+
+
+def is_alternative_request(text):
+    """True when the message asks for catalogue alternatives to a product."""
+    lowered = (text or "").lower()
+    if not lowered.strip():
+        return False
+    return any(re.search(pattern, lowered) for pattern in ALTERNATIVE_PATTERNS)
+
+
 def classify(text):
 
     if not text or not text.strip():

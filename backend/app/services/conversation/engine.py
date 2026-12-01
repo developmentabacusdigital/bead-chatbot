@@ -5,7 +5,7 @@ import re
 from itertools import combinations
 
 from app.services.conversation.state import get_or_create, save
-from app.services.conversation.intents import classify
+from app.services.conversation.intents import classify, is_alternative_request
 from app.services.conversation.constraints import (
     extract_into_state, extract_qualitative_into_state, extract_item_number,
     extract_product_family, extract_pin_type, extract_application, extract_material_alias,
@@ -569,16 +569,91 @@ def _known(value):
     return value is not None and str(value).strip() != ""
 
 
-def _numeric_spec(product, field):
-    key = {
+# Attributes that define a pin's design. Two records that share none of these
+# are not alternatives to each other, even when an incidental value such as one
+# hole diameter happens to be identical.
+DESIGN_FIELDS = (
+    "pin_type", "product_family", "material", "feature_type", "end_type",
+    "staking_end_type", "contact_end_type",
+)
+
+
+ALTERNATIVE_FIELDS = (
+    ("pin_type", "pin type"),
+    ("material", "material"),
+    ("feature_type", "feature type"),
+    ("end_type", "end type"),
+    ("staking_end_type", "staking end type"),
+    ("contact_end_type", "contact end type"),
+    ("length_in", "length"),
+    ("square_in", "square"),
+    ("diameter_in", "diameter"),
+    ("feature_width_in", "feature width"),
+    ("feature_diameter_in", "feature diameter"),
+    ("staking_diameter_in", "staking diameter"),
+    ("contact_diameter_in", "contact diameter"),
+    ("staking_hole_diameter_in", "staking hole diameter"),
+    ("contact_hole_diameter_in", "contact hole diameter"),
+)
+
+# Every published numeric dimension takes part in the evidence, so a
+# classification can never understate a difference the customer is shown. The
+# list is derived from the compared fields so the two cannot drift apart.
+NUMERIC_COMPARE_FIELDS = tuple(
+    field for field, _ in ALTERNATIVE_FIELDS if field.endswith("_in")
+)
+
+_NUMERIC_VALUE_RE = re.compile(r"(-?\d+(?:\.\d+)?)")
+
+
+def _numeric_value(product, field):
+    """Published numeric value for a field, or None when it is not listed."""
+    cached = {
         "length_in": "_length_num",
         "square_in": "_square_num",
         "diameter_in": "_diameter_num",
     }.get(field)
-    return product.get(key) if key else None
+    if cached and product.get(cached) is not None:
+        return product[cached]
+    value = product.get(field)
+    if value is None or isinstance(value, bool):
+        return None
+    match = _NUMERIC_VALUE_RE.search(str(value))
+    return float(match.group(1)) if match else None
+
+
+def _shared_design_fields(product, base):
+    shared = []
+    for field in DESIGN_FIELDS:
+        base_value = base.get(field)
+        if not _known(base_value):
+            continue
+        value = product.get(field)
+        if not _known(value):
+            continue
+        if str(value).strip().lower() == str(base_value).strip().lower():
+            shared.append(field)
+    return shared
 
 
 def _match_kind(product, base, hc):
+    """Classify how much *published* evidence supports a candidate.
+
+    Relevance policy (applied in this order):
+      * "weak" - shares no design-defining attribute with the reference, so
+        coincidental numeric overlaps are not presented as similarity.
+      * "exact" - every attribute published on the reference is published on
+        the candidate and equal.
+      * "approximate" - every published attribute is present, design attributes
+        are equal, and numeric differences are within 10%.
+      * "partial" - design attributes are shared, but published values differ or
+        reference attributes are missing (not listed) on the candidate.
+
+    Missing values are never treated as matches, and no value is inferred.
+    """
+    if [f for f in DESIGN_FIELDS if _known(base.get(f))] and not _shared_design_fields(product, base):
+        return "weak"
+
     exact_fields = 0
     saw_shared = False
     approximate = False
@@ -592,24 +667,24 @@ def _match_kind(product, base, hc):
             return "partial"
         exact_fields += 1
 
-    numeric_fields = (
-        ("length_in", hc["length_lo"] is not None or hc["length_hi"] is not None),
-        ("square_in", hc["square_lo"] is not None or hc["square_hi"] is not None),
-        ("diameter_in", hc["dia_lo"] is not None or hc["dia_hi"] is not None),
-    )
-    for field, has_hard_bound in numeric_fields:
+    hard_bounds = {
+        "length_in": hc["length_lo"] is not None or hc["length_hi"] is not None,
+        "square_in": hc["square_lo"] is not None or hc["square_hi"] is not None,
+        "diameter_in": hc["dia_lo"] is not None or hc["dia_hi"] is not None,
+    }
+    for field in NUMERIC_COMPARE_FIELDS:
         if not _known(base.get(field)):
             continue
         if not _known(product.get(field)):
             return "partial"
         saw_shared = True
-        pv = _numeric_spec(product, field)
-        bv = _numeric_spec(base, field)
+        pv = _numeric_value(product, field)
+        bv = _numeric_value(base, field)
         if pv is None or bv is None:
             continue
         if abs(pv - bv) < 1e-9:
             exact_fields += 1
-        elif not has_hard_bound and bv and abs(pv - bv) / abs(bv) <= 0.10:
+        elif not hard_bounds.get(field, False) and bv and abs(pv - bv) / abs(bv) <= 0.10:
             approximate = True
         else:
             return "partial"
@@ -621,14 +696,109 @@ def _match_kind(product, base, hc):
     return "partial"
 
 
-def _handle_alternatives(state, text):
+# Weights for ranking catalogue candidates by how much published data they
+# share with the reference product. Higher = more design-defining attribute.
+ALTERNATIVE_SCORE_WEIGHTS = {
+    "pin_type": 10,
+    "material": 5,
+    "feature_type": 4,
+    "end_type": 3,
+    "staking_end_type": 3,
+    "contact_end_type": 3,
+    "diameter_in": 2,
+    "contact_diameter_in": 2,
+    "contact_hole_diameter_in": 2,
+    "staking_hole_diameter_in": 2,
+    "feature_diameter_in": 2,
+    "staking_diameter_in": 2,
+    "square_in": 2,
+    "feature_width_in": 1,
+    "length_in": 1,
+}
+
+ALTERNATIVE_KIND_LABELS = {
+    "exact": "exact match",
+    "partial": "partial match",
+    "approximate": "approximate match",
+}
+
+
+def _alternative_base(state, text):
+    """Resolve the product an alternative request is about.
+
+    An identifier the customer typed wins, then another catalogue code in the
+    message, then the product already established in the conversation.
+    """
     item_num = extract_item_number(text)
-    base = None
     if item_num:
-        base = _find_product(item_num)
-    if base is None and state.active_problem.item_number is not None:
-        base = _find_product(state.active_problem.item_number.value)
+        product = _find_product(item_num)
+        if product:
+            return product
+    reference = primary_reference(text)
+    if reference is not None:
+        product = resolve_reference(reference)
+        if product:
+            return product
+    if state.active_problem.item_number is not None:
+        return _find_product(state.active_problem.item_number.value)
+    return None
+
+
+def _alternative_comparison(product, base):
+    """Compare published catalogue values only; never infer a value."""
+    shared, different, missing = [], [], []
+    for field, label in ALTERNATIVE_FIELDS:
+        base_value = base.get(field)
+        if not _known(base_value):
+            continue
+        value = product.get(field)
+        if not _known(value):
+            missing.append(label)
+        elif str(value).strip().lower() == str(base_value).strip().lower():
+            shared.append(label)
+        else:
+            different.append(
+                label + " " + str(value).strip() + " vs " + str(base_value).strip()
+            )
+    return shared, different, missing
+
+
+def _alternative_detail_lines(entry, base_num):
+    product = entry["product"]
+    lines = [
+        "  - " + _display(product.get("item_number")) + " - "
+        + ALTERNATIVE_KIND_LABELS.get(entry["kind"], "partial match"),
+    ]
+    if entry["shared"]:
+        lines.append("      Shares with " + base_num + ": " + ", ".join(entry["shared"][:6]))
+    else:
+        lines.append("      Shares no published attribute with " + base_num)
+    if entry["different"]:
+        lines.append("      Different: " + "; ".join(entry["different"][:4]))
+    if entry["missing"]:
+        lines.append(
+            "      Not listed for this item (not compared): " + ", ".join(entry["missing"][:5])
+        )
+    return lines
+
+
+def _handle_alternatives(state, text):
+    base = _alternative_base(state, text)
     if base is None:
+        item_num = extract_item_number(text)
+        if item_num:
+            # The customer named a product that is not in the catalogue extract.
+            # Report it instead of searching for something they did not ask about.
+            save(state)
+            return _response(state,
+                "I couldn't find " + item_num + " in the current catalogue extract, so I have not "
+                "substituted a different product. Please check the item number, or tell me which "
+                "catalogue product you would like alternatives for.",
+                [],
+                suggestions=[
+                    "Alternatives to W018-584AC",
+                    "Show me products like W018-584AC",
+                ])
         return _response(state,
             "Which product should I find alternatives for? Give me an item number like W018-584AC.",
             [],
@@ -642,40 +812,60 @@ def _handle_alternatives(state, text):
     catalog = _load_products()
 
     def score(p):
-        if p.get("item_number") == base.get("item_number"):
-            return -1
-        if not _satisfies_hard_constraints(p, hc):
-            return -1
         s = 0
-        if p.get("pin_type") and base.get("pin_type") and p["pin_type"] == base["pin_type"]:
-            s += 10
-        if p.get("material") and base.get("material") and p["material"] == base["material"]:
-            s += 5
-        if p.get("end_type") and base.get("end_type") and p["end_type"] == base["end_type"]:
-            s += 2
-        if p.get("square_in") and base.get("square_in") and p["square_in"] == base["square_in"]:
-            s += 1
-        if p.get("diameter_in") and base.get("diameter_in") and p["diameter_in"] == base["diameter_in"]:
-            s += 1
+        for field, weight in ALTERNATIVE_SCORE_WEIGHTS.items():
+            if not (_known(p.get(field)) and _known(base.get(field))):
+                continue
+            if str(p[field]).strip().lower() == str(base[field]).strip().lower():
+                s += weight
         return s
 
+    base_item = str(base.get("item_number"))
     scored = []
+    incompatible = 0
+    weak = 0
     for p in catalog:
-        s = score(p)
-        if s < 0:
+        if str(p.get("item_number")) == base_item:
             continue
-        public = {k: v for k, v in p.items() if not k.startswith("_")}
-        scored.append((s, _match_kind(p, base, hc), public))
+        if not _satisfies_hard_constraints(p, hc):
+            incompatible += 1
+            continue
+        kind = _match_kind(p, base, hc)
+        if kind == "weak":
+            weak += 1
+            continue
+        shared, different, missing = _alternative_comparison(p, base)
+        scored.append({
+            "score": score(p),
+            "kind": kind,
+            "product": {k: v for k, v in p.items() if not k.startswith("_")},
+            "shared": shared,
+            "different": different,
+            "missing": missing,
+        })
 
-    rank = {"exact": 0, "partial": 1, "approximate": 2}
-    scored.sort(key=lambda x: (rank[x[1]], -x[0], x[2].get("item_number", "")))
-    top = [entry[2] for entry in scored[:5]]
+    # Evidence tier first, then how much published data the candidate shares,
+    # then a stable item-number tie-break.
+    kind_rank = {"exact": 0, "approximate": 1, "partial": 2}
+    scored.sort(key=lambda entry: (
+        kind_rank[entry["kind"]],
+        -entry["score"],
+        entry["product"].get("item_number", ""),
+    ))
+    top = scored[:5]
     kind_counts = {
-        "exact": sum(1 for entry in scored if entry[1] == "exact"),
-        "partial": sum(1 for entry in scored if entry[1] == "partial"),
-        "approximate": sum(1 for entry in scored if entry[1] == "approximate"),
-        "incompatible": 0,
+        "exact": sum(1 for entry in scored if entry["kind"] == "exact"),
+        "partial": sum(1 for entry in scored if entry["kind"] == "partial"),
+        "approximate": sum(1 for entry in scored if entry["kind"] == "approximate"),
+        "incompatible": incompatible,
+        "weak": weak,
+        "considered": len(scored),
     }
+    base_num = str(base.get("item_number"))
+    base_missing = [
+        label for field, label in ALTERNATIVE_FIELDS if not _known(base.get(field))
+    ]
+    unavailable_specs = base_missing + ["mounting options"]
 
     if not top:
         active_desc = []
@@ -691,42 +881,133 @@ def _handle_alternatives(state, text):
             active_desc.append("diameter")
         if hc["position_count"] is not None:
             active_desc.append("position_count=" + str(hc["position_count"]))
-        reason = (" matching your active constraints (" + ", ".join(active_desc) + ")") if active_desc else ""
+        reason = (", matching your active constraints (" + ", ".join(active_desc) + ")") if active_desc else ""
         save(state)
         return _response(
             state,
-            "I couldn't find compatible alternatives to " + base["item_number"] + reason
-            + ". I'm not offering approximate matches that would violate your stated requirements.",
+            "I couldn't find compatible alternatives to " + base_num + reason
+            + " across the " + str(len(catalog)) + " catalogue records I can search. I'm not "
+            "offering approximate matches that would violate your stated requirements. "
+            "That reflects what the catalogue extract can establish, not a statement that "
+            "Bead has no similar product."
+            + ((" " + str(weak) + " catalogue record(s) shared no design-defining attribute "
+                "with " + base_num + " and were not treated as alternatives.") if weak else ""),
             [],
-            actions=[{"type": "rfi_prefill", "match_counts": kind_counts}],
+            actions=[{
+                "type": "rfi_prefill",
+                "match_counts": kind_counts,
+                "unavailable_specs": unavailable_specs,
+            }],
+            suggestions=[
+                "Prepare an RFI for " + base_num,
+                "Show me other product options",
+            ],
         )
 
-    reply = (
-        "Here are compatible alternatives to " + base["item_number"] + " ("
-        + _display(base.get("pin_type")) + ", " + _display(base.get("material"))
-        + "):\n\n" + _format_product_cards(top)
-        + "\n\nMatch labels: " + str(kind_counts["exact"]) + " exact, "
+    # Sharing one published attribute never establishes compatibility. Only a
+    # candidate whose published specifications all match (exactly, or within the
+    # approximate dimensional tolerance) supports specification-match wording.
+    specification_match = any(entry["kind"] in ("exact", "approximate") for entry in top)
+    heading = (
+        ("Here are catalogue alternatives to " + base_num
+         + " with the closest published specifications"
+         if specification_match else
+         "These are the closest catalogue matches to " + base_num
+         + "; they share published characteristics only")
+        + " (" + _display(base.get("pin_type")) + ", "
+        + _display(base.get("material")) + "):"
+    )
+
+    lines = [heading, "", _format_product_cards([entry["product"] for entry in top]), ""]
+    lines.append("How each alternative compares:")
+    for entry in top:
+        lines.extend(_alternative_detail_lines(entry, base_num))
+
+    lines.append("")
+    lines.append(
+        "Match labels: " + str(kind_counts["exact"]) + " exact, "
         + str(kind_counts["partial"]) + " partial, "
         + str(kind_counts["approximate"]) + " approximate. "
-        + "Incompatible products are excluded. Approximate here means close dimensional "
-        "similarity with no explicit conflicting requirement. Please confirm exact "
-        "specifications with Bead before selection."
+        + "Incompatible products are excluded."
+        + (" Approximate means every published dimension is within 10% with no explicit "
+           "conflicting requirement." if kind_counts["approximate"] else "")
+    )
+    if incompatible:
+        lines.append(
+            str(incompatible) + " catalogue record(s) conflicted with a requirement you stated "
+            "and were excluded."
+        )
+    if weak:
+        lines.append(
+            str(weak) + " catalogue record(s) share no design-defining attribute with "
+            + base_num + " and were not treated as alternatives."
+        )
+    if specification_match:
+        lines.append(
+            "These labels describe published catalogue data only; fit, mating and performance "
+            "are not established by it and should be confirmed with Bead."
+        )
+    else:
+        lines.append(
+            "Sharing published characteristics does not establish compatibility with " + base_num
+            + ": no candidate matches all of its published specifications. Fit, mating and "
+            "performance should be confirmed with Bead."
+        )
+    if base_missing:
+        lines.append(
+            "Unavailable specifications: the catalogue does not list "
+            + ", ".join(base_missing[:8]) + (" and " + str(len(base_missing) - 8) + " more" if len(base_missing) > 8 else "")
+            + " for " + base_num + "."
+        )
+    lines.append(
+        "Values marked not listed were not published for that item, so they were not compared "
+        "and were not assumed to match; values under Different were compared and differ."
+    )
+    lines.append(
+        "Mounting options are not present in the catalogue extract. Missing catalogue data "
+        "does not prove that no similar part exists; please confirm specifications with Bead "
+        "before selection."
     )
 
     save(state)
-    return _response(state, reply, [], products=top,
+    return _response(
+        state,
+        "\n".join(lines),
+        [],
+        products=[entry["product"] for entry in top],
         actions=[{
             "type": "alternatives_summary",
-            "compatibility": "compatible",
+            "compatibility": (
+                "published_specification_match" if specification_match else "unconfirmed"
+            ),
+            "compatibility_basis": (
+                "every published reference specification matches on at least one candidate"
+                if specification_match else
+                "shares published characteristics only; compatibility is not established"
+            ),
             "constraints": [k for k, v in hc.items() if v is not None],
             "match_counts": kind_counts,
-            "product_match_kinds": {entry[2]["item_number"]: entry[1] for entry in scored[:5]},
+            "product_match_kinds": {
+                entry["product"]["item_number"]: entry["kind"] for entry in top
+            },
+            "candidates": [
+                {
+                    "item_number": entry["product"].get("item_number"),
+                    "match_kind": entry["kind"],
+                    "shared": entry["shared"],
+                    "different": entry["different"],
+                    "not_listed": entry["missing"],
+                }
+                for entry in top
+            ],
+            "unavailable_specs": unavailable_specs,
         }],
         suggestions=[
-            "Compare " + base["item_number"] + " and " + top[0]["item_number"],
-            "Show me products like " + top[0]["item_number"],
-        ])
-
+            "Compare " + base_num + " and " + top[0]["product"]["item_number"],
+            "Show me products like " + top[0]["product"]["item_number"],
+            "Prepare an RFI for " + base_num,
+        ],
+    )
 
 FULL_RESET_PATTERNS = [
     r"\bactually\b.{0,30}\bforget\b",
@@ -840,8 +1121,21 @@ def handle_turn(session_id, message):
     intent = classify(text)
     state.current_intent = intent
 
-    if intent == "discover" and re.search(r"\b(similar|alternatives?|like)\b", text.lower()):
-        return _handle_alternatives(state, text)
+    # Alternative discovery is routed on the alternative phrasing itself, not on
+    # the coarse intent label: natural-language requests such as "I'd like to
+    # explore other similar options - can you suggest alternatives?" classify as
+    # questions (trailing "?") and used to fall through to the Q&A branch, which
+    # answers from marketing snippets and cannot search the catalogue.
+    if is_alternative_request(text) and intent in ("discover", "qa"):
+        # A question naming two products is about those two, not a request for
+        # a ranked list of alternatives to the first one.
+        names_one_product = len(_explicit_item_numbers(text)) < 2
+        if names_one_product and (
+            extract_item_number(text)
+            or primary_reference(text) is not None
+            or state.active_problem.item_number is not None
+        ):
+            return _handle_alternatives(state, text)
 
     extract_into_state(text, state.active_problem)
     extract_qualitative_into_state(text, state.active_problem)
