@@ -200,6 +200,7 @@ def _rehydrate_state(session_id: Optional[str], state_dict: Optional[dict]):
                         confidence=c.get("confidence", "high"),
                         unit=c.get("unit"),
                         raw_value=c.get("raw_value"),
+                        qualifier=c.get("qualifier"),
                     )
         if isinstance(state_dict.get("questions_asked"), list):
             state.questions_asked = state_dict["questions_asked"]

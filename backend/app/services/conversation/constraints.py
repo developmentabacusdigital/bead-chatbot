@@ -1,6 +1,8 @@
 """Regex-based constraint extraction. No LLM."""
 import re
 
+from app.services.catalog_codes import extract_item_number as extract_catalogue_item_number, strip_references
+
 MM_PER_INCH = 25.4
 
 
@@ -30,6 +32,25 @@ def _to_inches(value, unit):
     return value
 
 
+def _qualifier(raw_value):
+    raw = (raw_value or "").lower()
+    if raw == "exactly":
+        return "exact"
+    if raw:
+        return "approximate"
+    return None
+
+
+def _measurement_range(value, unit, raw_value):
+    inc = _to_inches(value, unit)
+    if inc is None or inc <= 0:
+        return None, None, None
+    qualifier = _qualifier(raw_value)
+    if qualifier == "approximate":
+        return round(inc * 0.9, 6), round(inc * 1.1, 6), qualifier
+    return inc, inc, qualifier
+
+
 # Item number pattern — used to strip item numbers from text before
 # volume extraction (so "W016-129" doesn't produce volume=129)
 _ITEM_NUMBER_RE = re.compile(r"\b[A-Z]\d{3}-\d{3,4}[A-Z]{0,3}\b")
@@ -37,11 +58,16 @@ _ITEM_NUMBER_RE = re.compile(r"\b[A-Z]\d{3}-\d{3,4}[A-Z]{0,3}\b")
 _UNIT_PAT = r"(mm|millimeters?|millimetres?|in|inch|inches|\")"
 _NUM_PAT = r"(\d+(?:\.\d+)?)"
 _UNIT_END = r"(?!\w)"
+_QUALIFIER_PAT = r"(?:exactly|approximately|about|roughly|around|~)"
+
+MATERIAL_ALIASES = {
+    "yellow brass": "BR",
+    "brass": "BR",
+}
 
 
 def extract_item_number(text):
-    m = _ITEM_NUMBER_RE.search(text.upper())
-    return m.group(0) if m else None
+    return extract_catalogue_item_number(text)
 
 
 def extract_product_family(text):
@@ -73,27 +99,39 @@ def extract_product_family(text):
 
 
 def extract_pin_type(text):
-    t = text.lower()
+    t = (text or "").lower()
     for cand in ["square tandem", "round tandem", "square wire", "round wire",
                  "square end", "round end", "square", "round", "hollow"]:
-        if cand in t:
+        if re.search(r"\b" + re.escape(cand) + r"\b", t):
             return cand.title()
     return None
 
 
-def extract_application(text):
-    t = text.lower()
-    for key, val in [("medical", "medical"), ("automotive", "automotive"),
-                     ("car", "automotive"), ("vehicle", "automotive"),
-                     ("aerospace", "aerospace"), ("defense", "aerospace"),
-                     ("industrial", "industrial"),
-                     ("pcb", "pcb"), ("board", "pcb"), ("overmold", "overmolded"),
-                     ("deutsch", "deutsch_compatible"), ("connector", "connector"),
-                     ("hvac", "hvac"), ("datacom", "communication"),
-                     ("communication", "communication")]:
+_APPLICATION_ALIASES = [
+    ("electrical connector", "connector"),
+    ("medical", "medical"), ("automotive", "automotive"),
+    ("car", "automotive"), ("vehicle", "automotive"),
+    ("aerospace", "aerospace"), ("defense", "aerospace"),
+    ("industrial connector", "industrial_connector"),
+    ("industrial", "industrial"),
+    ("pcb", "pcb"), ("board", "pcb"), ("overmold", "overmolded"),
+    ("deutsch", "deutsch_compatible"), ("connector", "connector"),
+    ("hvac", "hvac"), ("datacom", "communication"),
+    ("communication", "communication"),
+]
+
+
+def extract_application_provenance(text):
+    t = (text or "").lower()
+    for key, value in _APPLICATION_ALIASES:
         if key in t:
-            return val
+            return {"value": value, "raw": key}
     return None
+
+
+def extract_application(text):
+    provenance = extract_application_provenance(text)
+    return provenance["value"] if provenance else None
 
 
 def extract_mounting(text):
@@ -108,8 +146,21 @@ def extract_mounting(text):
 
 
 def extract_material(text):
+    t = (text or "").lower()
+    for alias, code in MATERIAL_ALIASES.items():
+        if re.search(r"\b" + re.escape(alias) + r"\b", t):
+            return code
     m = re.search(r"\b([CK]\d{5})\b", text.upper())
     return m.group(1) if m else None
+
+
+def extract_material_alias(text):
+    """Return (friendly name, catalogue code) for a recognised material alias."""
+    t = (text or "").lower()
+    for alias, code in MATERIAL_ALIASES.items():
+        if re.search(r"\b" + re.escape(alias) + r"\b", t):
+            return alias, code
+    return None
 
 
 def extract_position_count(text):
@@ -138,13 +189,13 @@ _NON_LENGTH_CONTEXT_BEFORE = re.compile(
     r"(?:diameter|dia\.?|pitch|square|sq\.?|width|thickness)\s*(?:of|is|:|=)?\s*$"
 )
 _NON_LENGTH_CONTEXT_AFTER = re.compile(
-    r"^\s*(?:diameter|dia\.?|pitch|square|sq\.?|width|thickness)\b"
+    r"^\s*(?:(?:in|of)\s+)?(?:diameter|dia\.?|pitch|square|sq\.?|width|thickness)\b"
 )
 
 
 def extract_length_with_provenance(text):
     """Extract length range in canonical inches, with unit and raw provenance."""
-    t = text.lower()
+    t = strip_references(text).lower()
 
     # Spoken half-measurements: "half a millimetre", "half an inch".
     m = re.search(rf"\b(?:half\s+(?:a|an)?\s*|a\s+half\s+){_UNIT_PAT}{_UNIT_END}", t)
@@ -154,28 +205,24 @@ def extract_length_with_provenance(text):
         return {"min": inc, "max": inc, "unit": unit, "raw": m.group(0).strip()}
 
     # Qualified exact/approximate measurements.
-    m = re.search(
-        rf"\b(?P<qual>exactly|approximately|about|roughly|~)\s*{_NUM_PAT}\s*{_UNIT_PAT}{_UNIT_END}",
+    for m in re.finditer(
+        rf"\b(?P<qual>{_QUALIFIER_PAT})\s*{_NUM_PAT}\s*{_UNIT_PAT}{_UNIT_END}",
         t,
-    )
-    if m:
+    ):
         before = t[:m.start()]
         after = t[m.end():]
         if _NON_LENGTH_CONTEXT_BEFORE.search(before) or _NON_LENGTH_CONTEXT_AFTER.search(after):
-            return None
+            continue
         v = _num(m.group(2))
         unit = _normalize_unit(m.group(3))
-        inc = _to_inches(v, unit)
-        if inc is not None and inc > 0:
-            approximate = m.group(1).lower() != "exactly"
-            lo = round(inc * 0.9, 6) if approximate else inc
-            hi = round(inc * 1.1, 6) if approximate else inc
+        lo, hi, qualifier = _measurement_range(v, unit, m.group(1))
+        if lo is not None:
             return {
                 "min": lo,
                 "max": hi,
                 "unit": unit,
                 "raw": m.group(0).strip(),
-                "qualifier": "approximate" if approximate else "exact",
+                "qualifier": qualifier,
             }
 
     # 1. Range: "between X [unit] and Y [unit]"
@@ -224,7 +271,7 @@ def extract_length_with_provenance(text):
                 return {"min": _to_inches(v, unit), "max": None, "unit": unit, "raw": m.group(0).strip()}
 
     # 4. Explicit length prefix: "length of 0.330 in", "length: 0.330 inches", "length is 1.25 millimeters"
-    m = re.search(rf"\b(?:length|l)\s*(?:of|is|:|=)?\s*{_NUM_PAT}\s*{_UNIT_PAT}?{_UNIT_END}", t)
+    m = re.search(rf"\b(?:length|l)\s*(?:of|is|should be|must be|needs to be|:|=)?\s*{_NUM_PAT}\s*{_UNIT_PAT}?{_UNIT_END}", t)
     if m:
         before = t[:m.start()]
         after = t[m.end():]
@@ -268,23 +315,31 @@ def extract_length_range(text):
 
 def extract_diameter_with_provenance(text):
     """Extract diameter range in canonical inches, with unit and raw provenance."""
-    t = text.lower()
+    t = strip_references(text).lower()
     if "diameter" not in t and "dia" not in t:
         return None
-    m = re.search(rf"\b(?:diameter|dia\.?)\s*(?:of|is|:|=)?\s*{_NUM_PAT}\s*{_UNIT_PAT}?{_UNIT_END}", t)
-    if m:
-        v = _num(m.group(1))
-        unit = _normalize_unit(m.group(2))
-        if v is not None and v > 0:
-            inc = _to_inches(v, unit)
-            return {"min": inc, "max": inc, "unit": unit, "raw": m.group(0).strip()}
-    m = re.search(rf"(?<!\w){_NUM_PAT}\s*{_UNIT_PAT}?\s*(?:diameter|dia\.?)\b", t)
-    if m:
-        v = _num(m.group(1))
-        unit = _normalize_unit(m.group(2))
-        if v is not None and v > 0:
-            inc = _to_inches(v, unit)
-            return {"min": inc, "max": inc, "unit": unit, "raw": m.group(0).strip()}
+
+    patterns = (
+        rf"\b(?:diameter|dia\.?)\s*(?:of|is|should be|must be|needs to be|:|=)?\s*(?:(?P<qual>{_QUALIFIER_PAT})\s*)?"
+        rf"(?P<num>{_NUM_PAT.strip('()')})\s*(?P<unit>{_UNIT_PAT.strip('()')})?{_UNIT_END}",
+        rf"\b(?:(?P<qual>{_QUALIFIER_PAT})\s*)?(?P<num>{_NUM_PAT.strip('()')})\s*"
+        rf"(?P<unit>{_UNIT_PAT.strip('()')})?\s*(?:in\s+)?(?:diameter|dia\.?)\b",
+    )
+    for pattern in patterns:
+        m = re.search(pattern, t)
+        if not m:
+            continue
+        lo, hi, qualifier = _measurement_range(
+            _num(m.group("num")), _normalize_unit(m.group("unit")), m.group("qual")
+        )
+        if lo is not None:
+            return {
+                "min": lo,
+                "max": hi,
+                "unit": _normalize_unit(m.group("unit")),
+                "raw": m.group(0).strip(),
+                "qualifier": qualifier,
+            }
     return None
 
 
@@ -296,8 +351,7 @@ def extract_diameter_range(text):
 
 
 def extract_volume(text):
-    # Strip item numbers first so their digits don't get misinterpreted
-    cleaned = _ITEM_NUMBER_RE.sub(" ", text.upper())
+    cleaned = strip_references(text).upper()
     cleaned_lower = cleaned.lower().replace(",", "")
 
     # Strip decimal measurements, unit-bearing dimensions, pitch, and position counts
@@ -351,27 +405,115 @@ def extract_into_state(text, state):
     ]:
         value = extractor(text)
         if value is not None:
-            state.set(field_name, value, source="user_stated", confidence="high")
+            raw_value = None
+            if field_name == "material":
+                alias = extract_material_alias(text)
+                if alias:
+                    raw_value = alias[0]
+            elif field_name == "application":
+                application = extract_application_provenance(text)
+                if application:
+                    raw_value = application["raw"]
+            state.set(
+                field_name,
+                value,
+                source="user_stated",
+                confidence="high",
+                raw_value=raw_value,
+            )
             newly_set[field_name] = value
 
     lr = extract_length_with_provenance(text)
     if lr:
         lo, hi = lr["min"], lr["max"]
         if lo is not None:
-            state.set("length_in_min", lo, source="user_stated", unit=lr["unit"], raw_value=lr["raw"])
+            state.set(
+                "length_in_min", lo, source="user_stated", unit=lr["unit"],
+                raw_value=lr["raw"], qualifier=lr.get("qualifier"),
+            )
             newly_set["length_in_min"] = lo
         if hi is not None:
-            state.set("length_in_max", hi, source="user_stated", unit=lr["unit"], raw_value=lr["raw"])
+            state.set(
+                "length_in_max", hi, source="user_stated", unit=lr["unit"],
+                raw_value=lr["raw"], qualifier=lr.get("qualifier"),
+            )
             newly_set["length_in_max"] = hi
 
     dr = extract_diameter_with_provenance(text)
     if dr:
         lo, hi = dr["min"], dr["max"]
         if lo is not None:
-            state.set("diameter_in_min", lo, source="user_stated", unit=dr["unit"], raw_value=dr["raw"])
+            state.set(
+                "diameter_in_min", lo, source="user_stated", unit=dr["unit"],
+                raw_value=dr["raw"], qualifier=dr.get("qualifier"),
+            )
             newly_set["diameter_in_min"] = lo
         if hi is not None:
-            state.set("diameter_in_max", hi, source="user_stated", unit=dr["unit"], raw_value=dr["raw"])
+            state.set(
+                "diameter_in_max", hi, source="user_stated", unit=dr["unit"],
+                raw_value=dr["raw"], qualifier=dr.get("qualifier"),
+            )
             newly_set["diameter_in_max"] = hi
 
     return newly_set
+
+
+_MISSING_DIAMETER_NOTE = "Dimensional requirement: pin diameter value not provided; confirm exact diameter."
+_MISSING_LENGTH_NOTE = "Dimensional requirement: pin length value not provided; confirm exact length."
+
+
+def extract_qualitative_into_state(text, state):
+    lowered = (text or "").lower()
+    added = []
+
+    def add(note):
+        if state.add_note(note):
+            added.append(note)
+
+    if re.search(r"\bcontact pins?\b", lowered):
+        add("Product type: Contact pin")
+    if re.search(r"\bcustom\b", lowered) and re.search(r"\b(pin|product|part|component|contact pin)\b", lowered):
+        add("Custom requirement: customer requested a custom contact pin")
+    if re.search(
+        r"(?:no exact (?:catalog(?:ue)? )?match|haven'?t found an exact match|"
+        r"can'?t find an exact match|couldn'?t find an exact match|exact match not found)",
+        lowered,
+    ):
+        add("Catalogue status: Exact catalogue match not established; Bead confirmation required")
+    if re.search(r"\bvibrat(?:ion|ing|e)\b", lowered):
+        add("Environmental requirement: component must withstand vibration")
+    temperature = re.search(
+        r"\b(?:elevated|high|operating|increased)\s+(?:operating\s+)?temperatures?\b|"
+        r"\btemperatures?\s+(?:limit|rating)\b",
+        lowered,
+    )
+    if temperature:
+        add("Environmental requirement: component must withstand elevated operating temperatures")
+    temp_limit = re.search(
+        r"(?:up to|max(?:imum)?|rated (?:to|for)|operating (?:temperature|temp)\s*(?:of|up to|:)?)\s*"
+        r"[-+]?\d+(?:\.\d+)?\s*(?:°|deg(?:rees?)?\s*)?[cf]\b|"
+        r"\b[-+]?\d+(?:\.\d+)?\s*(?:°\s*[cf]|deg(?:rees?)?\s*[cf])\b",
+        lowered,
+    )
+    if temp_limit:
+        add("Temperature limit: " + temp_limit.group(0).strip() + " (requires Bead engineering confirmation)")
+    if re.search(r"\bdiameter\b", lowered):
+        if extract_diameter_with_provenance(text):
+            state.remove_note(_MISSING_DIAMETER_NOTE)
+        else:
+            add(_MISSING_DIAMETER_NOTE)
+    if re.search(r"\blength\b", lowered):
+        if extract_length_with_provenance(text):
+            state.remove_note(_MISSING_LENGTH_NOTE)
+        else:
+            add(_MISSING_LENGTH_NOTE)
+    if re.search(
+        r"\b(?:organi[sz]e|prepare|compile|create|submit|gather)\b.{0,80}"
+        r"\b(?:requirements?|inquiry|enquiry|rfi|rfq)\b|"
+        r"\bsales or engineering team\b|\bengineering team\b",
+        lowered,
+    ):
+        add("Requested action: Prepare an RFI for sales/engineering review")
+    if "vibration" in lowered or "temperature" in lowered:
+        add("Unconfirmed requirement: vibration and temperature performance require Bead engineering confirmation")
+    return added

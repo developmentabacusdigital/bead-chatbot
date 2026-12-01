@@ -17,6 +17,19 @@ from app.knowledge.corpus import CORPUS as _BUNDLED_CORPUS
 
 logger = logging.getLogger(__name__)
 
+_QUERY_EXPANSIONS = {
+    "turned": ("screw machine", "machined", "machining", "swaging"),
+    "stamped": ("stamping", "forming", "press", "swaging"),
+    "stamping": ("stamped", "forming", "press", "swaging"),
+    "manufacturing": ("manufacture", "process", "swaging", "machining"),
+    "manufacture": ("manufacturing", "process", "swaging", "machining"),
+    "processes": ("process", "swaging", "machining", "forming"),
+    "process": ("processes", "swaging", "machining", "forming"),
+    "choosing": ("selection", "design", "considerations"),
+    "factors": ("considerations", "design", "tolerance", "cost"),
+    "consider": ("considerations", "selection", "design"),
+}
+
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "for", "to", "in", "on", "at",
     "is", "are", "was", "were", "be", "been", "being", "with", "by",
@@ -30,6 +43,17 @@ _STOPWORDS = {
 def _keywords(text):
     words = re.findall(r"[a-z0-9]+", text.lower())
     return set(w for w in words if w not in _STOPWORDS and len(w) > 2)
+
+
+def expand_query(text):
+    lowered = (text or "").lower()
+    extras = []
+    for term, expansions in _QUERY_EXPANSIONS.items():
+        if re.search(r"\b" + re.escape(term) + r"\b", lowered):
+            extras.extend(expansions)
+    if not extras:
+        return text or ""
+    return (text or "") + " " + " ".join(dict.fromkeys(extras))
 
 
 def _load_corpus_records(chunks_path: Path = None):
@@ -140,16 +164,18 @@ def search(query_vector, top_k=5):
             "source_url": c["source_url"],
             "source_title": c["source_title"],
             "content_type": c["content_type"],
+            "chunk_index": int(i),
             "score": float(scores[int(i)]),
         })
     return results
 
 
 def rerank(query, results, top_k=4):
-    q_kw = _keywords(query)
+    q_kw = _keywords(expand_query(query))
     for r in results:
         c_kw = _keywords(r["text"])
-        overlap = len(q_kw & c_kw) / max(len(q_kw), 1)
+        overlap_denominator = max(min(len(q_kw), 12), 1)
+        overlap = len(q_kw & c_kw) / overlap_denominator
         boost = 0.10 if r.get("content_type") == "blog" else 0.0
         r["_rerank_score"] = 0.6 * r["score"] + 0.4 * overlap + boost
     results.sort(key=lambda r: -r["_rerank_score"])

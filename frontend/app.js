@@ -264,6 +264,8 @@ function renderRfiBlock(stateObj) {
         ["application", "Application"],
         ["length_in_min", "Length min (in)"],
         ["length_in_max", "Length max (in)"],
+        ["square_in_min", "Square min (in)"],
+        ["square_in_max", "Square max (in)"],
         ["diameter_in_min", "Diameter min (in)"],
         ["diameter_in_max", "Diameter max (in)"],
         ["position_count", "Connector Positions (RFI note)"],
@@ -274,6 +276,10 @@ function renderRfiBlock(stateObj) {
         if (c && c.value !== null && c.value !== undefined && typeof c.value !== "object") {
             lines.push(label + ": " + textValue(c.value));
         }
+    });
+    arrayValue(ap.freeform_notes).forEach((note) => {
+        const cleaned = textValue(note, "");
+        if (cleaned) lines.push("Note: " + cleaned);
     });
 
     const newline = String.fromCharCode(10);
@@ -501,8 +507,12 @@ function renderConstraints(stateObj) {
         entries.push({ field, label, value: c.value, source: c.source || "user_stated" });
     });
 
+    const notes = arrayValue(ap.freeform_notes)
+        .map((n) => textValue(n, ""))
+        .filter((n) => n !== "");
+
     els.constraints.innerHTML = "";
-    if (!entries.length) {
+    if (!entries.length && !notes.length) {
         els.constraints.appendChild(
             el("div", { class: "empty-hint" }, ["No requirements captured yet. Start typing to begin."])
         );
@@ -516,6 +526,12 @@ function renderConstraints(stateObj) {
         if (inferred) {
             item.appendChild(el("div", { class: "constraint-source" }, ["inferred"]));
         }
+        els.constraints.appendChild(item);
+    });
+    notes.forEach((note) => {
+        const item = el("div", { class: "constraint-item note" });
+        item.appendChild(el("div", { class: "constraint-label" }, ["Requirement Note"]));
+        item.appendChild(el("div", { class: "constraint-value" }, [note]));
         els.constraints.appendChild(item);
     });
 }

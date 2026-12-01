@@ -12,6 +12,7 @@ class Constraint:
     confidence: str = "high"
     unit: Optional[str] = None
     raw_value: Optional[str] = None
+    qualifier: Optional[str] = None
 
     def to_dict(self):
         d = {"value": self.value, "source": self.source, "confidence": self.confidence}
@@ -19,6 +20,8 @@ class Constraint:
             d["unit"] = self.unit
         if self.raw_value is not None:
             d["raw_value"] = self.raw_value
+        if self.qualifier is not None:
+            d["qualifier"] = self.qualifier
         return d
 
 
@@ -41,15 +44,44 @@ class ProblemState:
     position_count: Optional[Constraint] = None
     freeform_notes: list = field(default_factory=list)
 
-    def set(self, field_name, value, source="user_stated", confidence="high", unit=None, raw_value=None):
+    def set(
+        self,
+        field_name,
+        value,
+        source="user_stated",
+        confidence="high",
+        unit=None,
+        raw_value=None,
+        qualifier=None,
+    ):
         existing = getattr(self, field_name, None)
         if existing is not None and existing.source == "user_stated" and source != "user_stated":
             return
         setattr(
             self,
             field_name,
-            Constraint(value=value, source=source, confidence=confidence, unit=unit, raw_value=raw_value),
+            Constraint(
+                value=value,
+                source=source,
+                confidence=confidence,
+                unit=unit,
+                raw_value=raw_value,
+                qualifier=qualifier,
+            ),
         )
+
+    def add_note(self, note):
+        text = str(note or "").strip()
+        if not text or text in self.freeform_notes:
+            return False
+        self.freeform_notes.append(text)
+        return True
+
+    def remove_note(self, note):
+        text = str(note or "").strip()
+        before = len(self.freeform_notes)
+        self.freeform_notes = [n for n in self.freeform_notes if str(n).strip() != text]
+        return len(self.freeform_notes) != before
 
     def known_fields(self):
         return [f for f in self.__dataclass_fields__ if f != "freeform_notes" and getattr(self, f) is not None]
@@ -78,7 +110,7 @@ class ConversationState:
     _just_switched: bool = False
 
     def archive_and_reset(self, reason, preserve_fields=None):
-        if self.active_problem.known_fields():
+        if self.active_problem.known_fields() or self.active_problem.freeform_notes:
             self.previous_problems.append({
                 "problem": self.active_problem.to_dict(),
                 "closed_reason": reason,
@@ -86,6 +118,9 @@ class ConversationState:
             })
 
         preserved = {}
+        preserved_notes = []
+        if preserve_fields:
+            preserved_notes = list(self.active_problem.freeform_notes)
         for field_name in preserve_fields or ():
             c = getattr(self.active_problem, field_name, None)
             if c is not None:
@@ -95,11 +130,14 @@ class ConversationState:
                     confidence=c.confidence,
                     unit=c.unit,
                     raw_value=c.raw_value,
+                    qualifier=c.qualifier,
                 )
 
         self.active_problem = ProblemState()
         for field_name, c in preserved.items():
             setattr(self.active_problem, field_name, c)
+        for note in preserved_notes:
+            self.active_problem.add_note(note)
         self.questions_asked = [q for q in self.questions_asked if q in preserved]
 
     def bump(self):

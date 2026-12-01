@@ -28,6 +28,23 @@ FAMILY_URL_PATTERNS = {
     "round_wire_pin": ("round-wire-pins",),
 }
 
+SEARCHABLE_CONSTRAINT_FIELDS = (
+    "item_number", "material", "product_family", "pin_type", "end_type",
+    "length", "square", "diameter", "position_count",
+)
+
+CATALOG_FIELD_FOR_CONSTRAINT = {
+    "item_number": "item_number",
+    "material": "material",
+    "product_family": "source_url",
+    "pin_type": "pin_type",
+    "end_type": "end_type",
+    "length": "length_in",
+    "square": "square_in",
+    "diameter": "diameter_in",
+    "position_count": "_position_count",
+}
+
 
 def _parse_inches(s):
     if s is None:
@@ -89,6 +106,14 @@ def _load_products():
 def catalog_has_position_counts():
     """True when at least one catalog record carries explicit position metadata."""
     return any(p.get("_position_count") is not None for p in _load_products())
+
+
+def catalog_field_available(constraint_name):
+    """True when the catalogue extract can search the named request constraint."""
+    catalog_key = CATALOG_FIELD_FOR_CONSTRAINT.get(constraint_name)
+    if catalog_key is None:
+        return False
+    return any(p.get(catalog_key) not in (None, "") for p in _load_products())
 
 
 def _ci_match(value, target):

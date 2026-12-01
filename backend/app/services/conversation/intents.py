@@ -1,6 +1,8 @@
 """Rule-based intent classifier."""
 import re
 
+from app.services.catalog_codes import has_reference
+
 INTENTS = ["discover", "qa", "compare", "rfi", "escalate", "off_topic"]
 
 PATTERNS = {
@@ -14,8 +16,8 @@ PATTERNS = {
         r"\bvolume\b",
         r"how much (would|does|do)",
         r"\bpricing\b", r"\bprice\b",
-        r"\b(lead time|delivery time|availability|available)\b",
-        r"\bcustom (?:quote|product|pin|design|feasibility)\b",
+        r"\b(lead time|delivery time|availability|available from stock|stock availability)\b",
+        r"\bcustom (?:contact )?(?:quote|product|pin|design|feasibility)\b",
         r"\btooling (?:cost|charge)\b",
     ],
     "escalate": [
@@ -66,6 +68,13 @@ BEAD_KEYWORDS = [
 
 ITEM_NUMBER_RE = re.compile(r"\b[A-Z]\d{3}-\d{3,4}[A-Z]{0,3}\b")
 
+CUSTOM_INQUIRY_PATTERNS = [
+    r"\bcustom (?:contact )?(?:pin|product|part|component|design)\b",
+    r"\b(?:no|without|haven'?t found|can'?t find|couldn'?t find)\b.{0,50}\bexact (?:catalog(?:ue)? )?match\b",
+    r"\b(?:organi[sz]e|prepare|compile|create|submit)\b.{0,80}\b(?:requirements?|inquiry|enquiry|rfi|rfq)\b",
+    r"\bsales or engineering team\b",
+]
+
 
 def classify(text):
 
@@ -83,13 +92,26 @@ def classify(text):
         if re.search(pattern, lowered):
             return "escalate"
 
+    if any(re.search(pattern, lowered) for pattern in CUSTOM_INQUIRY_PATTERNS):
+        return "rfi"
+
+    compare_requested = any(re.search(pattern, lowered) for pattern in PATTERNS["compare"])
+    if compare_requested and (has_reference(text) or bool(ITEM_NUMBER_RE.search(text.upper()))):
+        return "compare"
+
+    # Product discovery must win over generic question markers such as a
+    # trailing "?"; otherwise catalogue requests are diverted into Q&A.
+    for pattern in PATTERNS["discover"]:
+        if re.search(pattern, lowered):
+            return "discover"
+
     # Then all other intents in pattern order
     for intent, regexes in PATTERNS.items():
         if intent == "off_topic":
             continue
         if intent == "escalate":
             continue  # already checked
-        if intent == "compare" and not ITEM_NUMBER_RE.search(text.upper()):
+        if intent == "compare" and not has_reference(text):
             continue
         for pattern in regexes:
             if re.search(pattern, lowered):

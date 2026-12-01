@@ -1,18 +1,22 @@
 """Main conversation turn handler."""
+import copy
 import logging
 import re
+from itertools import combinations
 
 from app.services.conversation.state import get_or_create, save
 from app.services.conversation.intents import classify
 from app.services.conversation.constraints import (
-    extract_into_state, extract_item_number, extract_product_family, extract_pin_type,
-    extract_application,
+    extract_into_state, extract_qualitative_into_state, extract_item_number,
+    extract_product_family, extract_pin_type, extract_application, extract_material_alias,
 )
+from app.services.catalog_codes import find_references, primary_reference, resolve_reference
 from app.services.conversation.questions import select_next_question, summary
-from app.services.retrieval.vector_store import search as vsearch, rerank
+from app.services.retrieval.vector_store import search as vsearch, rerank, expand_query
 from app.services.retrieval.product_search import (
     search_products, _load_products, _ci_match, _range_match, _to_float, _family_matches,
-    catalog_has_position_counts, _parse_position_count,
+    catalog_has_position_counts, catalog_field_available, _parse_position_count,
+    CATALOG_FIELD_FOR_CONSTRAINT,
 )
 from app.services.retrieval.answer import compose_qa_answer, compose_refusal
 
@@ -101,7 +105,7 @@ def _format_requirement_summary(problem):
 
 COMMERCIAL_QA_RE = re.compile(
     r"\b(lead time|delivery time|sample|samples|quote|quotation|pricing|price|"
-    r"custom (?:product|pin|design|feasibility)|tooling cost|stock availability)\b",
+    r"custom (?:contact )?(?:product|pin|design|feasibility)|tooling cost|stock availability)\b",
     re.IGNORECASE,
 )
 
@@ -128,9 +132,166 @@ def _has_meaningful_constraints(problem):
     ])
 
 
+_CONSTRAINT_ATTRIBUTES = {
+    "item_number": ("item_number",),
+    "material": ("material",),
+    "product_family": ("product_family",),
+    "pin_type": ("pin_type",),
+    "end_type": ("end_type",),
+    "length": ("length_in_min", "length_in_max"),
+    "square": ("square_in_min", "square_in_max"),
+    "diameter": ("diameter_in_min", "diameter_in_max"),
+    "position_count": ("position_count",),
+}
+
+_CONSTRAINT_LABELS = {
+    "item_number": "item number",
+    "material": "material",
+    "product_family": "pin family",
+    "pin_type": "pin type",
+    "end_type": "end type",
+    "length": "length",
+    "square": "square size",
+    "diameter": "diameter",
+    "position_count": "connector positions",
+    "application": "application",
+    "mounting": "mounting",
+}
+
+_RELAXATION_ORDER = (
+    "product_family", "pin_type", "end_type", "diameter", "material", "length", "square",
+)
+
+
+def _active_search_constraints(problem):
+    return tuple(
+        name for name, attrs in _CONSTRAINT_ATTRIBUTES.items()
+        if any(getattr(problem, attr, None) is not None for attr in attrs)
+    )
+
+
+def _copy_without_constraints(problem, drop_names):
+    relaxed = copy.copy(problem)
+    for name in drop_names:
+        for attr in _CONSTRAINT_ATTRIBUTES.get(name, ()):
+            setattr(relaxed, attr, None)
+    return relaxed
+
+
+def _relaxed_discovery_search(problem, limit=5):
+    """Use the existing product search with progressively relaxed constraints."""
+    active = _active_search_constraints(problem)
+    droppable = [name for name in _RELAXATION_ORDER if name in active]
+    drop_sets = [(name,) for name in droppable]
+    drop_sets.extend(combinations(droppable, 2))
+
+    for drops in drop_sets:
+        retained = tuple(name for name in active if name not in drops)
+        if not retained:
+            continue
+        results = search_products(_copy_without_constraints(problem, drops), limit=limit)
+        if results:
+            return results, tuple(drops), retained
+    return [], (), active
+
+
+def _relaxed_search(problem, limit=5):
+    results, _, _ = _relaxed_discovery_search(problem, limit=limit)
+    return results
+
+
+def _unavailable_specs(problem):
+    unavailable = []
+    for name in ("application", "mounting"):
+        constraint = getattr(problem, name, None)
+        if constraint is not None:
+            stated = getattr(constraint, "raw_value", None) or str(constraint.value)
+            unavailable.append(
+                _CONSTRAINT_LABELS[name] + " (" + str(stated) + "): "
+                "the current catalogue extract has no " + _CONSTRAINT_LABELS[name] + " field"
+            )
+    for name in _active_search_constraints(problem):
+        if not catalog_field_available(name):
+            unavailable.append(
+                _CONSTRAINT_LABELS[name] + ": the current catalogue extract has no matching field"
+            )
+    return unavailable
+
+
+def _approximate_specs(problem):
+    notes = []
+    for name in ("length", "square", "diameter"):
+        seen = False
+        for attr in _CONSTRAINT_ATTRIBUTES[name]:
+            constraint = getattr(problem, attr, None)
+            if constraint is not None and getattr(constraint, "qualifier", None) == "approximate":
+                raw = getattr(constraint, "raw_value", None) or _CONSTRAINT_LABELS[name]
+                notes.append(_CONSTRAINT_LABELS[name] + " " + str(raw) + " (kept as an approximate range)")
+                seen = True
+                break
+        if seen:
+            continue
+    return notes
+
+
+def _material_alias_note(text, problem):
+    alias = extract_material_alias(text)
+    material = getattr(problem, "material", None)
+    if not alias or material is None:
+        return None
+    if str(material.value).upper() != str(alias[1]).upper():
+        return None
+    return "'" + alias[0] + "' was mapped to catalogue material code '" + str(alias[1]) + "'."
+
+
+def _clarification_tail(state, explicit_cmd):
+    if explicit_cmd:
+        return ""
+    next_q = select_next_question(state.active_problem, state.questions_asked)
+    if not next_q:
+        return ""
+    state.questions_asked.append(next_q["field"])
+    save(state)
+    return "\n\nTo narrow this down: " + next_q["prompt"]
+
+
+def _match_notes(text, problem, relaxed_fields, unavailable):
+    notes = []
+    alias_note = _material_alias_note(text, problem)
+    if alias_note:
+        notes.append(alias_note)
+    notes.extend(_approximate_specs(problem))
+    if unavailable:
+        notes.append("Unavailable specifications: " + "; ".join(unavailable) + ".")
+    if relaxed_fields:
+        notes.append(
+            "I relaxed " + ", ".join(_CONSTRAINT_LABELS.get(name, name) for name in relaxed_fields)
+            + " to find partial matches."
+        )
+    notes.append("Displayed values come directly from the catalogue extract; confirm tolerances with Bead before selection.")
+    return "\n".join("- " + note for note in notes)
+
+
+def _discovery_action(match_type, matched_fields, relaxed_fields, unavailable):
+    return [{
+        "type": "product_matches",
+        "match_type": match_type,
+        "matched_constraints": list(matched_fields),
+        "relaxed_constraints": list(relaxed_fields),
+        "unavailable_specs": list(unavailable),
+        "catalogue_fields": {
+            name: CATALOG_FIELD_FOR_CONSTRAINT.get(name) for name in matched_fields
+        },
+    }]
+
+
 def _find_product(item_number):
+    reference = primary_reference(item_number)
+    if reference is not None:
+        product = resolve_reference(reference)
+        return dict(product) if product else None
     catalog = _load_products()
-    num_upper = item_number.upper()
+    num_upper = str(item_number).upper()
     for p in catalog:
         if p.get("item_number", "").upper() == num_upper:
             return dict(p)
@@ -157,37 +318,105 @@ def _relaxed_search(problem, limit=5):
     return []
 
 
+def _comparison_candidate(base, catalog):
+    base_num = base.get("item_number")
+    scored = []
+    for product in catalog:
+        if product.get("item_number") == base_num:
+            continue
+        if base.get("material") and product.get("material") != base.get("material"):
+            continue
+        if base.get("source_url") and product.get("source_url") != base.get("source_url"):
+            continue
+        differences = 0
+        unknown = 0
+        for key, _ in COMPARE_FIELDS:
+            if key == "item_number":
+                continue
+            a_known = _known(base.get(key))
+            b_known = _known(product.get(key))
+            if not a_known or not b_known:
+                unknown += 1
+            elif str(base.get(key)).strip().lower() != str(product.get(key)).strip().lower():
+                differences += 1
+        if not differences:
+            continue
+        score = differences * 2 - unknown
+        if base.get("pin_type") == product.get("pin_type") and _known(base.get("pin_type")):
+            score += 3
+        scored.append((score, dict(product)))
+    if not scored:
+        return None
+    scored.sort(key=lambda entry: (-entry[0], str(entry[1].get("item_number") or "")))
+    return scored[0][1]
+
+
 def _handle_compare(state, text):
-    item_nums = re.findall(r"\b([A-Z]\d{3}-\d{3,4}[A-Z]{0,3})\b", text.upper())
-    if len(item_nums) < 2:
+    references = find_references(text)
+    auto_selected = False
+    family_notes = []
+    resolved = []
+    seen = set()
+    for reference in references:
+        product = resolve_reference(reference)
+        if not product:
+            continue
+        item_number = product.get("item_number")
+        if item_number in seen:
+            continue
+        seen.add(item_number)
+        resolved.append(dict(product))
+        if reference.kind == "family" and len(reference.products) > 1:
+            family_notes.append(
+                str(reference.raw) + " is a catalogue series with " + str(len(reference.products))
+                + " variants; using " + str(item_number) + " as the representative item."
+            )
+
+    if len(resolved) < 2 and resolved:
+        candidate = _comparison_candidate(resolved[0], _load_products())
+        if candidate:
+            resolved.append(candidate)
+            auto_selected = True
+
+    if len(resolved) < 2:
+        explicit = re.findall(r"\b([A-Z]\d{3}-\d{3,4}[A-Z]{0,3})\b", text.upper())
+        unique = []
+        for item_number in explicit:
+            if item_number not in unique:
+                unique.append(item_number)
+        if len(unique) >= 2:
+            resolved = []
+            for item_number in unique[:2]:
+                product = _find_product(item_number)
+                if product:
+                    resolved.append(dict(product))
+            auto_selected = False
+
+    if not resolved:
         return _response(state,
-            "I can compare two Bead products if you give me their item numbers. "
+            "I can compare two Bead products if you give me an item number or catalogue code. "
             "For example: 'compare W018-584AC and W020-431AC'.",
             [],
             suggestions=["Compare W018-584AC and W020-431AC", "Compare W025-048AC and W025-051AC"])
+    if len(resolved) < 2:
+        reference = primary_reference(text)
+        name = reference.raw if reference else "that product"
+        return _response(
+            state,
+            "I found " + name + " in the catalogue, but I couldn't select a second product with "
+            "enough published specifications for a meaningful comparison. Would you like me to "
+            "broaden the comparison to other product families?",
+            [],
+            suggestions=["Broaden the comparison", "Show me alternatives to " + name],
+        )
 
-    seen, unique = set(), []
-    for n in item_nums:
-        if n not in seen:
-            seen.add(n)
-            unique.append(n)
-    if len(unique) < 2:
-        return _response(state, "I need two different item numbers to compare.", [])
-
-    a_num, b_num = unique[0], unique[1]
-    a, b = _find_product(a_num), _find_product(b_num)
-
-    if a is None and b is None:
-        return _response(state, "I couldn't find " + a_num + " or " + b_num + " in the Bead catalog.", [])
-    if a is None:
-        return _response(state, "I found " + b_num + " but not " + a_num + " in the Bead catalog.", [])
-    if b is None:
-        return _response(state, "I found " + a_num + " but not " + b_num + " in the Bead catalog.", [])
-
+    a, b = resolved[0], resolved[1]
+    a_num, b_num = a.get("item_number"), b.get("item_number")
     rows = []
     differences = 0
     matches = 0
     unknown = 0
+    unavailable_fields = []
     for key, label in COMPARE_FIELDS:
         raw_a, raw_b = a.get(key), b.get(key)
         a_known = raw_a is not None and str(raw_a).strip() != ""
@@ -196,11 +425,10 @@ def _handle_compare(state, text):
         bv = str(raw_b).strip() if b_known else "Not listed"
         is_unknown = not a_known or not b_known
         same = (not is_unknown and av.lower() == bv.lower())
-        # Skip item_number entirely from counts - it's an identity field,
-        # not a spec. Missing specs are never counted as matches.
         if key != "item_number":
             if is_unknown:
                 unknown += 1
+                unavailable_fields.append(label)
             elif same:
                 matches += 1
             else:
@@ -211,12 +439,17 @@ def _handle_compare(state, text):
         })
 
     lines = [
-        "Comparing " + a_num + " and " + b_num + ":",
+        "Comparing " + str(a_num) + " and " + str(b_num) + ":",
         "",
         "  - " + str(matches) + " published field(s) match",
         "  - " + str(differences) + " published field(s) differ",
-        "  - " + str(unknown) + " field(s) are not listed in the catalog extract",
+        "  - " + str(unknown) + " field(s) are not listed in the catalogue extract",
     ]
+    if auto_selected:
+        lines.append("  - " + str(b_num) + " was selected from the catalogue because it shares the "
+                     "same published material and catalogue category and has published differences.")
+    for note in family_notes:
+        lines.append("  - " + note)
     meaningful = [r for r in rows if not r["same"] and not r["unknown"] and r["field"] != "item_number"]
     if meaningful:
         lines.append("")
@@ -224,17 +457,24 @@ def _handle_compare(state, text):
         for r in meaningful[:6]:
             lines.append("  - " + r["label"] + ":  " + a_num + " = " + str(r["a"])
                          + "   |   " + b_num + " = " + str(r["b"]))
+    lines.append("")
+    lines.append("Unavailable specifications: mounting options are not present in the catalogue extract.")
+    if unavailable_fields:
+        lines.append("Not listed for one or both products: " + ", ".join(sorted(set(unavailable_fields))) + ".")
+    lines.append("I'm comparing published catalogue fields only; suitability depends on your application "
+                 "and should be confirmed with Bead.")
 
     save(state)
     return _response(state, "\n".join(lines), [], products=[a, b],
         actions=[{
             "type": "comparison", "rows": rows, "a": a, "b": b,
             "counts": {"matches": matches, "differences": differences, "unknown": unknown},
+            "auto_selected": auto_selected,
+            "unavailable_specs": ["mounting options"] + sorted(set(unavailable_fields)),
         }],
         suggestions=[
-            "Show me alternatives to " + a_num,
-            "Request a quote for " + a_num,
-            "Compare " + a_num + " with another product",
+            "Show me alternatives to " + str(a_num),
+            "Compare " + str(a_num) + " with another product",
         ])
 
 
@@ -353,6 +593,7 @@ def _handle_alternatives(state, text):
 
     # Extract any new constraints from the current message (e.g. "alternatives in C26000")
     extract_into_state(text, state.active_problem)
+    extract_qualitative_into_state(text, state.active_problem)
     hc = _active_hard_constraints(state.active_problem)
 
     catalog = _load_products()
@@ -560,6 +801,7 @@ def handle_turn(session_id, message):
         return _handle_alternatives(state, text)
 
     extract_into_state(text, state.active_problem)
+    extract_qualitative_into_state(text, state.active_problem)
 
     # Product info lookup: only when the message is NOT asking about a specific
     # attribute. Attribute questions route to Q&A.
@@ -613,8 +855,8 @@ def handle_turn(session_id, message):
         try:
             from app.knowledge.embed import load_pretrained, embed_texts as _embed
             load_pretrained()
-            qvec = _embed([text])[0]
-            raw = vsearch(qvec, top_k=8)
+            qvec = _embed([expand_query(text)])[0]
+            raw = vsearch(qvec, top_k=15)
             evidence = rerank(text, raw, top_k=4)
             evidence = [e for e in evidence if e["_rerank_score"] > 0.35]
         except Exception as exc:
@@ -622,7 +864,8 @@ def handle_turn(session_id, message):
             evidence = []
 
         if not evidence:
-            return _response(state, compose_refusal("related"), [], suggestions=[
+            refusal_kind = "related" if (extract_item_number(text) and _is_attribute_question(text)) else "unsupported"
+            return _response(state, compose_refusal(refusal_kind), [], suggestions=[
                 "What is the swaging process?",
                 "What materials does Bead work with?",
             ])
@@ -654,21 +897,29 @@ def handle_turn(session_id, message):
                 suggestions=["Show me other product options", "Prepare an RFI with this requirement"],
             )
 
+        active = _active_search_constraints(state.active_problem)
+        unavailable = _unavailable_specs(state.active_problem)
         products = search_products(state.active_problem, limit=5)
         if products:
             save(state)
-            heading = "I found " + str(len(products)) + " product(s) matching your requirements:"
-            body = _format_product_cards(products)
-            tail = ""
-            if not explicit_cmd:
-                next_q = select_next_question(state.active_problem, state.questions_asked)
-                if next_q:
-                    tail = "\n\nTo narrow this down: " + next_q["prompt"]
-                    state.questions_asked.append(next_q["field"])
-                    save(state)
-            if (state.active_problem.position_count is not None
-                    and not catalog_has_position_counts()):
-                tail += "\n\n(Note: connector position count is saved for your RFI summary; the current catalog extract does not include that field.)"
+            approximate = bool(_approximate_specs(state.active_problem))
+            heading = (
+                "I found " + str(len(products)) + " catalogue product(s) matching every "
+                + ("searchable requirement within the approximate ranges you gave:"
+                   if approximate else "searchable requirement:")
+            )
+            categories = (
+                "Match categories: exact " + str(len(products)) + ", partial 0, unavailable "
+                + str(len(unavailable)) + "."
+            )
+            notes = _match_notes(text, state.active_problem, (), unavailable)
+            tail = _clarification_tail(state, explicit_cmd)
+            reply = "\n".join([
+                heading,
+                _format_product_cards(products),
+                categories,
+                notes,
+            ]) + tail
 
             product_suggestions = []
             if len(products) >= 2:
@@ -677,45 +928,75 @@ def handle_turn(session_id, message):
             product_suggestions.append("Show me alternatives to " + products[0]["item_number"])
             product_suggestions.append("Request a quote for " + products[0]["item_number"])
 
-            return _response(state, heading + "\n" + body + tail, [],
-                             products=products, suggestions=product_suggestions)
+            return _response(
+                state, reply, [], products=products, suggestions=product_suggestions,
+                actions=_discovery_action("exact", active, (), unavailable),
+            )
 
-        relaxed = _relaxed_search(state.active_problem, limit=5)
+        relaxed, dropped, retained = _relaxed_discovery_search(state.active_problem, limit=5)
         if relaxed:
             save(state)
-            heading = "I relaxed some filters to find these products:"
-            return _response(state,
-                heading + "\n" + _format_product_cards(relaxed) + "\n\nYou can refine this or request an RFI.",
-                [], products=relaxed,
+            heading = "I relaxed some filters to find partial catalogue matches:"
+            categories = (
+                "Match categories: exact 0, partial " + str(len(relaxed)) + ", unavailable "
+                + str(len(unavailable)) + "."
+            )
+            notes = _match_notes(text, state.active_problem, dropped, unavailable)
+            tail = _clarification_tail(state, explicit_cmd)
+            reply = "\n".join([
+                heading,
+                _format_product_cards(relaxed),
+                categories,
+                notes,
+            ]) + tail
+            return _response(
+                state, reply, [], products=relaxed,
                 suggestions=[
                     "Show me alternatives to " + relaxed[0]["item_number"],
                     "Request a quote for " + relaxed[0]["item_number"],
-                ])
+                ],
+                actions=_discovery_action("partial", retained, dropped, unavailable),
+            )
 
-    if explicit_cmd:
-        return _response(state,
-            "I couldn't find products matching that description in the Bead catalog. "
-            "Try being more specific, or tell me the pin family (hollow, solid wire, "
-            "end-to-end, or pin assembly).",
-            [],
-            suggestions=[
-                "Show me hollow pin products",
-                "Show me square tandem pins",
-                "Show me end-to-end pins",
-            ])
-
-    next_q = select_next_question(state.active_problem, state.questions_asked)
-    if next_q:
-        state.questions_asked.append(next_q["field"])
-        save(state)
-        return _response(state, next_q["prompt"], [])
+    unavailable = _unavailable_specs(state.active_problem)
+    active = _active_search_constraints(state.active_problem)
+    lines = ["I couldn't establish a useful catalogue match from the requirements I could search."]
+    if active:
+        lines.append(
+            "Searchable requirements checked: "
+            + ", ".join(_CONSTRAINT_LABELS.get(name, name) for name in active) + "."
+        )
+    if unavailable:
+        lines.append(
+            "Unavailable specifications: " + "; ".join(unavailable)
+            + ". Missing catalogue data does not prove that no suitable part exists."
+        )
+    alias_note = _material_alias_note(text, state.active_problem)
+    if alias_note:
+        lines.append(alias_note)
+    lines.extend(_approximate_specs(state.active_problem))
+    tail = _clarification_tail(state, explicit_cmd)
+    if tail:
+        lines.append(tail.strip())
+        lines.append("If the geometry is fixed, I can also prepare an RFI for Bead confirmation.")
+    else:
+        lines.append(
+            "If this is a custom requirement or needs Bead confirmation, I can prepare an RFI "
+            "with your requirements."
+        )
 
     save(state)
-    return _response(state,
-        "I've captured these requirements but couldn't find a match.\n\n"
-        + _format_requirement_summary(state.active_problem),
+    return _response(
+        state,
+        "\n".join(lines) + "\n\n" + _format_requirement_summary(state.active_problem),
         [],
-        actions=[{"type": "rfi_prefill"}])
+        actions=[{
+            "type": "rfi_prefill",
+            "unavailable_specs": unavailable,
+            "searchable_requirements_checked": list(active),
+        }],
+        suggestions=["Show me other product options", "Prepare an RFI with this requirement"],
+    )
 
 
 def _public_evidence(evidence):

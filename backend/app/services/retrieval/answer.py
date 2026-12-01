@@ -24,8 +24,9 @@ _COMMITMENT_RE = re.compile(
 )
 
 REFUSAL_UNSUPPORTED = (
-    "I couldn't verify that from Bead Electronics' available technical information. "
-    "I can help route this to the appropriate Bead team instead."
+    "I couldn't verify that from the Bead Electronics technical resources I can access. "
+    "You can ask about Bead's swaging process, contact pin families, or materials, "
+    "or share your specific pin requirements if you'd like to explore options."
 )
 REFUSAL_OFF_TOPIC = (
     "That's outside what I can help with here. I'm focused on Bead Electronics "
@@ -196,7 +197,10 @@ def compose_qa_answer(question, evidence, use_llm=True):
         "with 'In general' and never attribute them to Bead unless a source supports that. "
         "Never state prices, firm lead times, sample availability, custom feasibility, "
         "certifications, or exact product specifications unless the supplied source explicitly "
-        "states them. For commercial requests, recommend an RFI instead of making a commitment. "
+        "states them. If the supplied sources only cover part of the question, answer only "
+        "the supported portion with inline citations and clearly state which part is not "
+        "covered in the available Bead resources without inventing specifications or "
+        "manufacturing details. For commercial requests, recommend an RFI instead of making a commitment. "
         "Write naturally: a short question gets a concise answer, a comparison gets structure. "
         "Cite source-supported claims inline like [Source 1], one marker per claim. "
         "Do not group citations and do not add a Sources list; the UI shows links."
