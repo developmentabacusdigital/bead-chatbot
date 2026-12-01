@@ -148,6 +148,15 @@ components:
           type: [string, "null"]
         state:
           type: object
+        rfi_sections:
+          type: array
+          description: >-
+            Structured, customer-readable RFI sections shared by the chat reply,
+            sidebar, copied RFI and email handoff. Empty when nothing has been
+            captured yet; an RFI built from it is prepared, not submitted.
+          default: []
+          items:
+            $ref: "#/components/schemas/RfiSection"
         evidence:
           type: array
           items:
@@ -177,6 +186,30 @@ components:
           items:
             type: string
           default: []
+    RfiSection:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        items:
+          type: array
+          default: []
+          items:
+            $ref: "#/components/schemas/RfiSectionItem"
+    RfiSectionItem:
+      type: object
+      required: [text, source]
+      properties:
+        text:
+          type: string
+        source:
+          type: string
+          description: >-
+            Provenance of the item: user_stated, missing for awaiting-specification
+            placeholders, standard for standing confirmation lines, or another label.
+        field:
+          type: [string, "null"]
     ProductInfo:
       type: object
       required: [item_number]

@@ -705,6 +705,22 @@ a.product-card:hover .product-link-hint {
     background: var(--bead-surface-subtle);
 }
 
+.constraint-section {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--bead-text-secondary);
+    font-weight: 700;
+    margin-top: 4px;
+}
+
+.constraint-item.section-item .constraint-value {
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 13px;
+    line-height: 1.45;
+}
+
 .action-btn {
     width: 100%;
     padding: 11px 16px;

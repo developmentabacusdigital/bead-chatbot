@@ -6,7 +6,8 @@ from app.services.retrieval.product_search import _load_products
 
 
 _CANDIDATE_RE = re.compile(
-    r"\b[A-Z]{1,3}[-\s]?\d{1,5}(?:[-\s]?\d{1,8})?(?:[-\s]?[A-Z]{1,6})?\b",
+    r"\b(?P<code>[A-Z]{1,3}[-\s]?\d{1,5}(?:[-\s]?\d{1,8})?)"
+    r"(?P<suffix>[-\s]?[A-Z]{1,6})?\b",
     re.IGNORECASE,
 )
 
@@ -53,6 +54,19 @@ def _catalogue_index():
     return exact, families, prefixes
 
 
+def _catalogue_match(code, exact, families, prefixes):
+    if code in exact:
+        product = exact[code]
+        return "item", [product], product["item_number"]
+    if code in families:
+        products = sorted(families[code], key=lambda p: str(p.get("item_number") or ""))
+        return "family", products, products[0]["item_number"] if products else None
+    if code in prefixes:
+        products = sorted(prefixes[code], key=lambda p: str(p.get("item_number") or ""))
+        return "prefix", products, products[0]["item_number"] if products else None
+    return None, None, None
+
+
 def find_references(text):
     exact, families, prefixes = _catalogue_index()
     references = []
@@ -60,32 +74,23 @@ def find_references(text):
     for match in _CANDIDATE_RE.finditer(text or ""):
         raw = match.group(0).strip()
         code = normalize_code(raw)
-        if not code or code in seen:
-            continue
-        if code in exact:
-            product = exact[code]
-            reference = CatalogReference(
-                raw=raw, code=code, kind="item",
-                item_number=product["item_number"], products=[product],
-            )
-        elif code in families:
-            products = sorted(families[code], key=lambda p: str(p.get("item_number") or ""))
-            reference = CatalogReference(
-                raw=raw, code=code, kind="family",
-                item_number=products[0]["item_number"] if products else None,
-                products=products,
-            )
-        elif code in prefixes:
-            products = sorted(prefixes[code], key=lambda p: str(p.get("item_number") or ""))
-            reference = CatalogReference(
-                raw=raw, code=code, kind="prefix",
-                item_number=products[0]["item_number"] if products else None,
-                products=products,
-            )
-        else:
+        suffix = match.group("suffix") or ""
+        kind, products, item_number = _catalogue_match(code, exact, families, prefixes)
+        if kind is None and suffix[:1].isspace():
+            # Some catalogue codes carry a spaced suffix ("W020-678 AC"), but the
+            # same shape also matches the ordinary word that follows a code
+            # ("M060-046 and ..."). Retry without that tail so the explicitly
+            # written code is not dropped.
+            raw = match.group("code").strip()
+            code = normalize_code(raw)
+            kind, products, item_number = _catalogue_match(code, exact, families, prefixes)
+        if kind is None or not code or code in seen:
             continue
         seen.add(code)
-        references.append(reference)
+        references.append(CatalogReference(
+            raw=raw, code=code, kind=kind,
+            item_number=item_number, products=products,
+        ))
     return references
 
 

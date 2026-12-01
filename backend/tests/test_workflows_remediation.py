@@ -204,7 +204,7 @@ def test_custom_rfi_accumulates_requirements_across_turns():
 
     r3 = handle_turn(sid, "Please prepare an RFI with these updated requirements.")
     assert any(a.get("type") == "rfi_prefill" for a in r3["actions"])
-    assert "industrial_connector" in r3["reply"]
+    assert "Industrial connector" in r3["reply"]
     assert "BR" in r3["reply"]
     assert "vibration" in r3["reply"].lower()
 

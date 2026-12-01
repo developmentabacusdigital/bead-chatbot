@@ -63,11 +63,23 @@ class EvidenceInfo(BaseModel):
     chunk_index: Optional[int] = None
 
 
+class RfiSectionItem(BaseModel):
+    text: str
+    source: str
+    field: Optional[str] = None
+
+
+class RfiSection(BaseModel):
+    title: str
+    items: list[RfiSectionItem] = []
+
+
 class ChatResponse(BaseModel):
     session_id: str
     reply: str
     intent: Optional[str]
     state: dict
+    rfi_sections: list[RfiSection] = []
     evidence: list[EvidenceInfo]
     products: list[ProductInfo]
     actions: list

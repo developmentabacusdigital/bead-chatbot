@@ -11,7 +11,7 @@ from app.services.conversation.constraints import (
     extract_product_family, extract_pin_type, extract_application, extract_material_alias,
 )
 from app.services.catalog_codes import find_references, primary_reference, resolve_reference
-from app.services.conversation.questions import select_next_question, summary
+from app.services.conversation.questions import select_next_question, summary, rfi_sections
 from app.services.retrieval.vector_store import search as vsearch, rerank, expand_query
 from app.services.retrieval.product_search import (
     search_products, _load_products, _ci_match, _range_match, _to_float, _family_matches,
@@ -351,46 +351,89 @@ def _comparison_candidate(base, catalog):
     return scored[0][1]
 
 
-def _handle_compare(state, text):
-    references = find_references(text)
-    auto_selected = False
-    family_notes = []
-    resolved = []
-    seen = set()
-    for reference in references:
+_EXPLICIT_ITEM_RE = re.compile(r"\b[A-Z]\d{3}-\d{3,4}[A-Z]{0,3}\b")
+
+
+def _explicit_item_numbers(text):
+    """Item identifiers the customer typed explicitly, in the order written."""
+    unique = []
+    for match in _EXPLICIT_ITEM_RE.finditer((text or "").upper()):
+        item_number = match.group(0)
+        if item_number not in unique:
+            unique.append(item_number)
+    return unique
+
+
+def _requested_comparison_products(text):
+    """Resolve exactly the products a comparison request names.
+
+    Explicitly typed item numbers take precedence over automatic candidate
+    selection and keep their written order. Other catalogue references (series
+    or family codes) are only added where they are not already covered.
+    Returns (products, family_notes, unresolved_item_numbers).
+    """
+    upper = (text or "").upper()
+    entries = {}
+    unresolved = []
+    for item_number in _explicit_item_numbers(text):
+        product = _find_product(item_number)
+        if product is None:
+            unresolved.append(item_number)
+            continue
+        key = str(product.get("item_number") or item_number).upper()
+        if key in entries:
+            continue
+        entries[key] = (upper.find(item_number), dict(product), None)
+
+    for reference in find_references(text):
         product = resolve_reference(reference)
         if not product:
             continue
-        item_number = product.get("item_number")
-        if item_number in seen:
+        key = str(product.get("item_number") or "").upper()
+        if not key or key in entries:
             continue
-        seen.add(item_number)
-        resolved.append(dict(product))
+        note = None
         if reference.kind == "family" and len(reference.products) > 1:
-            family_notes.append(
-                str(reference.raw) + " is a catalogue series with " + str(len(reference.products))
-                + " variants; using " + str(item_number) + " as the representative item."
+            note = (
+                str(reference.raw) + " is a catalogue series with "
+                + str(len(reference.products)) + " variants; using "
+                + str(product.get("item_number")) + " as the representative item."
             )
+        entries[key] = (upper.find(str(reference.raw).upper()), dict(product), note)
 
-    if len(resolved) < 2 and resolved:
-        candidate = _comparison_candidate(resolved[0], _load_products())
-        if candidate:
-            resolved.append(candidate)
-            auto_selected = True
+    ordered = sorted(
+        entries.values(), key=lambda entry: (entry[0], str(entry[1].get("item_number") or "")),
+    )
+    products = [entry[1] for entry in ordered]
+    family_notes = [entry[2] for entry in ordered if entry[2]]
+    return products, family_notes, unresolved
+
+
+def _handle_compare(state, text):
+    resolved, family_notes, unresolved = _requested_comparison_products(text)
+    auto_selected = False
 
     if len(resolved) < 2:
-        explicit = re.findall(r"\b([A-Z]\d{3}-\d{3,4}[A-Z]{0,3})\b", text.upper())
-        unique = []
-        for item_number in explicit:
-            if item_number not in unique:
-                unique.append(item_number)
-        if len(unique) >= 2:
-            resolved = []
-            for item_number in unique[:2]:
-                product = _find_product(item_number)
-                if product:
-                    resolved.append(dict(product))
-            auto_selected = False
+        if unresolved:
+            # The customer named a product that is not in the catalogue extract.
+            # Report it rather than silently swapping in a different product.
+            save(state)
+            return _response(
+                state,
+                "I couldn't find " + ", ".join(unresolved) + " in the current catalogue "
+                "extract, so I have not substituted a different product. Please check the "
+                "item number, or tell me which catalogue product you would like to compare with.",
+                [],
+                suggestions=[
+                    "Compare W018-584AC and W020-431AC",
+                    "Show me alternatives to W018-584AC",
+                ],
+            )
+        if len(resolved) == 1:
+            candidate = _comparison_candidate(resolved[0], _load_products())
+            if candidate:
+                resolved.append(candidate)
+                auto_selected = True
 
     if not resolved:
         return _response(state,
@@ -1028,6 +1071,7 @@ def _response(
         "reply": reply,
         "intent": state.current_intent,
         "state": state.to_dict(),
+        "rfi_sections": rfi_sections(state.active_problem),
         "evidence": evidence or [],
         "products": products or [],
         "actions": actions or [],

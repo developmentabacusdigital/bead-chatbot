@@ -249,41 +249,67 @@ async function copyTextSafe(text, btn, statusEl, onCopied) {
     }
 }
 
-function renderRfiBlock(stateObj) {
+function rfiSectionsText(sections) {
+    const blocks = [];
+    arrayValue(sections).forEach((section) => {
+        if (!section || typeof section !== "object") return;
+        const title = textValue(section.title, "");
+        const items = arrayValue(section.items)
+            .map((item) => textValue(item && typeof item === "object" ? item.text : item, ""))
+            .filter((item) => item !== "");
+        if (!title || !items.length) return;
+        const newline = String.fromCharCode(10);
+        blocks.push([title + ":"].concat(items.map((item) => "  - " + item)).join(newline));
+    });
+    return blocks.join(String.fromCharCode(10, 10));
+}
+
+function fallbackRfiSections(stateObj) {
+    const ap = (stateObj && stateObj.active_problem) || {};
+    const sections = [];
+    const add = (title, items) => {
+        const texts = arrayValue(items)
+            .filter((value) => typeof value === "string" && value.trim() !== "")
+            .map((value) => value.trim());
+        if (texts.length) {
+            sections.push({ title, items: texts.map((text) => ({ text, source: "user_stated" })) });
+        }
+    };
+    const fieldText = (key, label) => {
+        const c = ap[key];
+        if (!c || c.value === null || c.value === undefined || typeof c.value === "object") return null;
+        return label + ": " + textValue(c.value);
+    };
+    add("Product", [
+        fieldText("product_family", "Product type"),
+        fieldText("item_number", "Item number"),
+        fieldText("pin_type", "Pin type"),
+        fieldText("material", "Material"),
+        fieldText("end_type", "End type"),
+        fieldText("volume", "Estimated volume"),
+    ]);
+    add("Application", [
+        fieldText("application", "Application"),
+        fieldText("mounting", "Mounting"),
+    ]);
+    add("Dimensional requirements", [
+        fieldText("diameter_in_min", "Diameter") || "Diameter: Awaiting specification",
+        fieldText("length_in_min", "Length") || "Length: Awaiting specification",
+        fieldText("square_in_min", "Square"),
+        fieldText("position_count", "Connector positions"),
+    ]);
+    add("Additional requirements", arrayValue(ap.freeform_notes));
+    return sections;
+}
+
+function renderRfiBlock(stateObj, sections) {
     const ap = stateObj && stateObj.active_problem;
     if (!ap) return el("div");
 
-    const lines = [];
-    const fields = [
-        ["item_number", "Item Number"],
-        ["product_family", "Product Family"],
-        ["pin_type", "Pin Type"],
-        ["material", "Material"],
-        ["end_type", "End Type"],
-        ["mounting", "Mounting"],
-        ["application", "Application"],
-        ["length_in_min", "Length min (in)"],
-        ["length_in_max", "Length max (in)"],
-        ["square_in_min", "Square min (in)"],
-        ["square_in_max", "Square max (in)"],
-        ["diameter_in_min", "Diameter min (in)"],
-        ["diameter_in_max", "Diameter max (in)"],
-        ["position_count", "Connector Positions (RFI note)"],
-        ["volume", "Volume"],
-    ];
-    fields.forEach(([k, label]) => {
-        const c = ap[k];
-        if (c && c.value !== null && c.value !== undefined && typeof c.value !== "object") {
-            lines.push(label + ": " + textValue(c.value));
-        }
-    });
-    arrayValue(ap.freeform_notes).forEach((note) => {
-        const cleaned = textValue(note, "");
-        if (cleaned) lines.push("Note: " + cleaned);
-    });
-
     const newline = String.fromCharCode(10);
-    const summaryText = lines.join(newline) || "General Bead Electronics product enquiry";
+    const summaryText = rfiSectionsText(sections)
+        || rfiSectionsText(fallbackRfiSections(stateObj))
+        || "General Bead Electronics product enquiry";
     const bodyText = "RFI from Bead Product Assistant" + newline + newline
         + summaryText
         + newline + newline
@@ -425,7 +451,7 @@ function addMessage(role, content, options = {}) {
                 bubble.appendChild(renderComparisonTable(action));
             }
             if (action.type === "rfi_prefill" && options.state) {
-                bubble.appendChild(renderRfiBlock(options.state));
+                bubble.appendChild(renderRfiBlock(options.state, options.rfi_sections));
             }
         });
     }
@@ -498,7 +524,7 @@ const FIELD_LABELS = {
     volume: "Volume",
 };
 
-function renderConstraints(stateObj) {
+function renderConstraints(stateObj, sections) {
     const ap = (stateObj && stateObj.active_problem) || {};
     const entries = [];
     Object.entries(FIELD_LABELS).forEach(([field, label]) => {
@@ -512,6 +538,32 @@ function renderConstraints(stateObj) {
         .filter((n) => n !== "");
 
     els.constraints.innerHTML = "";
+    const grouped = arrayValue(sections).filter((section) =>
+        section && typeof section === "object" && arrayValue(section.items).length
+    );
+    if (grouped.length) {
+        grouped.forEach((section) => {
+            els.constraints.appendChild(
+                el("div", { class: "constraint-section" }, [textValue(section.title, "")])
+            );
+            arrayValue(section.items).forEach((item) => {
+                const text = textValue(item && typeof item === "object" ? item.text : item, "");
+                if (!text) return;
+                const source = item && typeof item === "object"
+                    ? textValue(item.source, "user_stated") : "user_stated";
+                const inferred = source !== "user_stated" && source !== "missing" && source !== "standard";
+                const node = el("div", {
+                    class: "constraint-item section-item" + (inferred ? " inferred" : "")
+                });
+                node.appendChild(el("div", { class: "constraint-value" }, [text]));
+                if (inferred) {
+                    node.appendChild(el("div", { class: "constraint-source" }, ["inferred"]));
+                }
+                els.constraints.appendChild(node);
+            });
+        });
+        return;
+    }
     if (!entries.length && !notes.length) {
         els.constraints.appendChild(
             el("div", { class: "empty-hint" }, ["No requirements captured yet. Start typing to begin."])
@@ -579,12 +631,13 @@ async function sendMessage(text) {
             suggestions: arrayValue(data.suggestions),
             warnings: arrayValue(data.warnings),
             state: data.state,
+            rfi_sections: arrayValue(data.rfi_sections),
             degraded: data.degraded === true,
             citations: textValue(data.citations, ""),
             llm_error: data.llm_error === true,
         });
 
-        renderConstraints(data.state);
+        renderConstraints(data.state, data.rfi_sections);
     } catch (e) {
         removeTyping();
         addMessage("assistant", "Sorry, I couldn't reach the assistant. Please try again.", {
